@@ -553,7 +553,8 @@ class ModelPaymentPayneteasyForm extends Model
         {
             $query_config
                 ->setRedirectUrl($redirect_url)
-                ->setCallbackUrl($redirect_url)
+                // The gateway notification has its own address and is answered without a redirect
+                ->setCallbackUrl($redirect_url . (strpos($redirect_url, '?') === false ? '?' : '&') . 'callback=1')
             ;
         }
 

@@ -59,7 +59,10 @@ class ControllerPaymentPaynetEasyForm extends Controller
         $this->load->model('payment/payneteasy_form');
 
         $order_id = isset($this->request->get['order_id']) ? (int) $this->request->get['order_id'] : 0;
-        $callback = $_REQUEST;
+        // Request parameters of the URL and the form: cookies are not callback data
+        $callback = array_merge($_GET, $_POST);
+        // The gateway's server notification: answered with a short text, never redirected
+        $is_server_callback = isset($_GET['callback']) && $_GET['callback'] === '1';
 
         try
         {
@@ -71,7 +74,18 @@ class ControllerPaymentPaynetEasyForm extends Controller
         catch (Exception $exception)
         {
             $this->logException($exception);
+
+            if ($is_server_callback)
+            {
+                $this->answerServerCallback(false);
+            }
+
             $this->errorRedirect('text_technical_error');
+        }
+
+        if ($is_server_callback)
+        {
+            $this->answerServerCallback(true);
         }
 
         // The order already has a payment result (repeated return or callback):
@@ -105,6 +119,23 @@ class ControllerPaymentPaynetEasyForm extends Controller
                               preg_replace('/[^a-z_-]/i', '', (string) $response->getStatus()) . "'");
             $this->errorRedirect('text_payment_not_passed');
         }
+    }
+
+    /**
+     * Answers the gateway's server notification and ends the request
+     *
+     * @param       bool        $ok         The notification was processed
+     */
+    protected function answerServerCallback($ok)
+    {
+        if (!headers_sent())
+        {
+            header($ok ? 'HTTP/1.1 200 OK' : 'HTTP/1.1 400 Bad Request');
+            header('Content-Type: text/plain; charset=UTF-8');
+        }
+
+        echo $ok ? 'OK' : 'ERROR';
+        exit;
     }
 
     /**
