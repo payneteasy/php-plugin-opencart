@@ -155,7 +155,12 @@ class ModelPaymentPayneteasyForm extends Model
         }
         else
         {
-            $this->cancelOrder($opencart_order, $paynet_transaction->getLastError()->getMessage());
+            // The error text of the request is not signed by the gateway: the history gets
+            // the signed payment id and status only
+            $this->cancelOrder(
+                $opencart_order,
+                $this->getPaymentNotePrefix($paynet_transaction->getPayment()->getPaynetId()) . $paynet_transaction->getStatus()
+            );
         }
 
         return $callback_response;
