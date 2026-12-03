@@ -35,18 +35,22 @@ class ControllerPaymentPaynetEasyForm extends Controller
 
         try
         {
-            $response = $this
+            // The form of a payment started for this order a few minutes ago, or a new one
+            $form_url = $this
                 ->model_payment_payneteasy_form
                 ->startSale($order_id, $redirect_url)
             ;
-
-            $this->redirect($response->getRedirectUrl());
         }
         catch (Exception $exception)
         {
             $this->logException($exception);
-            $this->errorRedirect('text_technical_error');
+            // The customer data did not pass the checks of the gateway (phone, address)
+            $this->errorRedirect($exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
+                                 && $exception->getCode() === ModelPaymentPayneteasyForm::DATA_ERROR
+                                 ? 'text_data_error' : 'text_technical_error');
         }
+
+        $this->redirect($form_url);
     }
 
     /**
@@ -59,8 +63,16 @@ class ControllerPaymentPaynetEasyForm extends Controller
         $this->load->model('payment/payneteasy_form');
 
         $order_id = isset($this->request->get['order_id']) ? (int) $this->request->get['order_id'] : 0;
-        // Request parameters of the URL and the form: cookies are not callback data
-        $callback = array_merge($_GET, $_POST);
+        // Request parameters of the URL and the form: cookies are not callback data.
+        // Only the scalar gateway fields go to the library.
+        $callback = array();
+        foreach (array_merge($_GET, $_POST) as $field => $value)
+        {
+            if (is_string($field) && is_scalar($value) && preg_match('/^[a-z_-]{1,40}$/', $field))
+            {
+                $callback[$field] = (string) $value;
+            }
+        }
         // The gateway's server notification: answered with a short text, never redirected
         $is_server_callback = isset($_GET['callback']) && $_GET['callback'] === '1';
 
@@ -148,7 +160,9 @@ class ControllerPaymentPaynetEasyForm extends Controller
 
         $this->data['heading_title']            = $this->language->get('heading_title');
         $this->data['text_payment_failed']      = $this->language->get('text_payment_failed');
-        $this->data['text_payment_fail_reason'] = $this->session->data['payment_fail_reason'];
+        $this->data['text_payment_fail_reason'] = isset($this->session->data['payment_fail_reason'])
+                                                ? $this->session->data['payment_fail_reason']
+                                                : $this->language->get('text_payment_not_passed');
 
         $this->data['button_continue']          = $this->language->get('button_continue');
         $this->data['continue']                 = $this->getSecureLink('checkout/checkout');

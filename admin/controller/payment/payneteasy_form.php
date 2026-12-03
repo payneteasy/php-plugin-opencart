@@ -21,6 +21,13 @@ class ControllerPaymentPaynetEasyForm extends Controller
 		$this->load->model('setting/setting');
         $this->load->model('setting/extension');
 
+        // The form does not show the saved key: an empty field keeps it
+        if (    $this->request->server['REQUEST_METHOD'] == 'POST'
+            &&  trim((string) (isset($this->request->post['payneteasy_form_signing_key']) ? $this->request->post['payneteasy_form_signing_key'] : '')) === '')
+        {
+            $this->request->post['payneteasy_form_signing_key'] = (string) $this->config->get('payneteasy_form_signing_key');
+        }
+
 		if (($this->request->server['REQUEST_METHOD'] == 'POST') && $this->validate())
         {
             unset($this->request->post['payneteasy_form_module']);
@@ -82,6 +89,11 @@ class ControllerPaymentPaynetEasyForm extends Controller
      */
     public function install()
     {
+        if (!$this->user->hasPermission('modify', 'extension/payment'))
+        {
+            return;
+        }
+
         $this->load->model('payment/payneteasy_form');
         $this->model_payment_payneteasy_form->install();
     }
@@ -91,6 +103,11 @@ class ControllerPaymentPaynetEasyForm extends Controller
      */
     public function uninstall()
     {
+        if (!$this->user->hasPermission('modify', 'extension/payment'))
+        {
+            return;
+        }
+
         $this->load->model('payment/payneteasy_form');
         $this->model_payment_payneteasy_form->uninstall();
     }
@@ -122,6 +139,7 @@ class ControllerPaymentPaynetEasyForm extends Controller
         $this->setTemplatePhrase('entry_end_point');
         $this->setTemplatePhrase('entry_login');
         $this->setTemplatePhrase('entry_signing_key');
+        $this->setTemplatePhrase('text_signing_key_saved');
         $this->setTemplatePhrase('entry_sandbox_gateway');
         $this->setTemplatePhrase('entry_production_gateway');
         $this->setTemplatePhrase('entry_gateway_mode');
@@ -142,7 +160,9 @@ class ControllerPaymentPaynetEasyForm extends Controller
         $this->setConfigValue('checkout_title');
         $this->setConfigValue('end_point');
         $this->setConfigValue('login');
-        $this->setConfigValue('signing_key');
+        // The key is not shown again
+        $this->data['payneteasy_form_signing_key']       = '';
+        $this->data['payneteasy_form_signing_key_saved'] = (string) $this->config->get('payneteasy_form_signing_key') !== '';
         $this->setConfigValue('sandbox_gateway');
         $this->setConfigValue('production_gateway');
         $this->setConfigValue('gateway_mode');

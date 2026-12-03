@@ -17,6 +17,16 @@ use PaynetEasy\PaynetEasyApi\Exception\ResponseException;
 class ModelPaymentPayneteasyForm extends Model
 {
     /**
+     * Code of the exception about customer data that do not pass the checks of the gateway
+     */
+    const DATA_ERROR = 4220;
+
+    /**
+     * Seconds a started payment form is opened again instead of a new sale
+     */
+    const OPEN_ATTEMPT_SECONDS = 900;
+
+    /**
      * Get payment method metadata
      *
      * @param       array       $address        Billing address
@@ -42,9 +52,33 @@ class ModelPaymentPayneteasyForm extends Model
      * @param       integer                         $order_id               Order ID
      * @param       string                          $redirect_url           Url for final payment processing
      *
-     * @return      \PaynetEasy\PaynetEasyApi\Transport\Response            Gateway response object
+     * @return      string                                                  Address of the payment form
      */
     public function startSale($order_id, $redirect_url)
+    {
+        // A double click, "Back" and "Continue" again, two tabs: one request at a time,
+        // and a form started a few minutes ago for the same amount is opened again
+        $this->lockOrder($order_id);
+
+        try
+        {
+            return $this->startLockedSale($order_id, $redirect_url);
+        }
+        finally
+        {
+            $this->unlockOrder($order_id);
+        }
+    }
+
+    /**
+     * Starts the sale of the order or returns the form of its open payment. Runs under the order lock.
+     *
+     * @param       integer     $order_id           Order ID
+     * @param       string      $redirect_url       Url for final payment processing
+     *
+     * @return      string                          Address of the payment form
+     */
+    protected function startLockedSale($order_id, $redirect_url)
     {
         $this->load->model('checkout/order');
 
@@ -56,6 +90,41 @@ class ModelPaymentPayneteasyForm extends Model
         if (!$this->isAwaitingPayment($opencart_order))
         {
             throw new ResponseException("Order with id '" . (int) $order_id . "' already has a payment result");
+        }
+
+        $this->ensurePaymentsTable();
+        $amount = $this->getOrderAmount($opencart_order);
+
+        $open = $this->db->query
+        ("
+            SELECT `paynet_id`, `form_url`
+            FROM `" . DB_PREFIX . "payneteasy_form_payment`
+            WHERE `client_id` = '" . (int) $order_id . "'
+              AND `created` > '" . (time() - self::OPEN_ATTEMPT_SECONDS) . "'
+              AND `amount` = '{$this->db->escape($amount)}'
+              AND `currency` = '{$this->db->escape($opencart_order['currency_code'])}'
+            ORDER BY `created` DESC
+            LIMIT 1
+        ");
+        // Only a form the gateway still reports as open
+        if (!empty($open->row['form_url']) && strpos($open->row['form_url'], 'https://') === 0)
+        {
+            $transaction = $this->getPaynetTransaction($opencart_order);
+            $transaction->getPayment()->setPaynetId($open->row['paynet_id']);
+            $transaction->setStatus(PaymentTransaction::STATUS_PROCESSING);
+
+            try
+            {
+                $this->getPaymentProcessor()->executeQuery('status', $transaction);
+                if ($transaction->isProcessing())
+                {
+                    return $open->row['form_url'];
+                }
+            }
+            catch (Exception $e)
+            {
+                // No usable answer: a new payment is started
+            }
         }
 
         $paynet_transaction = $this->getPaynetTransaction($opencart_order, $redirect_url);
@@ -70,12 +139,19 @@ class ModelPaymentPayneteasyForm extends Model
         catch (Exception $e)
         {
             $this->cancelOrder($opencart_order, "Order '{$order_id}' cancelled, error occured");
+
+            // Nothing was sent: the customer data did not pass the checks of the gateway
+            if ($e instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
+                && strlen((string) $paynet_transaction->getPayment()->getPaynetId()) === 0)
+            {
+                throw new \PaynetEasy\PaynetEasyApi\Exception\ValidationException($e->getMessage(), self::DATA_ERROR);
+            }
             throw $e;
         }
 
-        $this->savePaymentIds($paynet_transaction->getPayment());
+        $this->savePaymentIds($paynet_transaction->getPayment(), (string) $response->getRedirectUrl(), $amount, $opencart_order['currency_code']);
 
-        return $response;
+        return (string) $response->getRedirectUrl();
     }
 
     /**
@@ -143,6 +219,19 @@ class ModelPaymentPayneteasyForm extends Model
             ->getPaymentProcessor()
             ->processCustomerReturn($callback_response, $paynet_transaction)
         ;
+
+        // A declined attempt does not cancel the order while another attempt of the order
+        // is still open (the customer may pay in the other tab)
+        if (!$paynet_transaction->isApproved() && $this->hasOtherOpenAttempt($opencart_order, (string) $paynet_transaction->getPayment()->getPaynetId()))
+        {
+            $this->addOrderNote(
+                $opencart_order['order_id'],
+                0,
+                $this->getPaymentNotePrefix($paynet_transaction->getPayment()->getPaynetId()) . $paynet_transaction->getStatus() . ', another payment of the order is open'
+            );
+
+            return $callback_response;
+        }
 
         if ($paynet_transaction->isApproved())
         {
@@ -230,6 +319,79 @@ class ModelPaymentPayneteasyForm extends Model
         );
 
         $this->log->write("PaynetEasy: payment {$paynet_id} approved for order {$order_id}, which already had a payment result");
+    }
+
+    /**
+     * True, if the order has another attempt started less than OPEN_ATTEMPT_SECONDS
+     * ago that the gateway reports as processing or approved. An attempt whose status
+     * is not known counts as open.
+     *
+     * @param       array       $opencart_order     OpenCart order
+     * @param       string      $paynet_id          The declined attempt
+     *
+     * @return      boolean
+     */
+    protected function hasOtherOpenAttempt(array $opencart_order, $paynet_id)
+    {
+        $this->ensurePaymentsTable();
+
+        $attempts = $this->db->query
+        ("
+            SELECT `paynet_id`
+            FROM `" . DB_PREFIX . "payneteasy_form_payment`
+            WHERE `client_id` = '" . (int) $opencart_order['order_id'] . "'
+              AND `paynet_id` <> '{$this->db->escape($paynet_id)}'
+              AND `created` > '" . (time() - self::OPEN_ATTEMPT_SECONDS) . "'
+            ORDER BY `created` DESC
+            LIMIT 3
+        ");
+
+        foreach ($attempts->rows as $row)
+        {
+            $transaction = $this->getPaynetTransaction($opencart_order);
+            $transaction->getPayment()->setPaynetId($row['paynet_id']);
+            $transaction->setStatus(PaymentTransaction::STATUS_PROCESSING);
+
+            try
+            {
+                $this->getPaymentProcessor()->executeQuery('status', $transaction);
+            }
+            catch (Exception $e)
+            {
+                // Declined or error is final; no answer: the attempt may still be paid
+                if (in_array($transaction->getStatus(), array(PaymentTransaction::STATUS_DECLINED, PaymentTransaction::STATUS_FILTERED), true))
+                {
+                    continue;
+                }
+                return true;
+            }
+
+            if ($transaction->isApproved() || $transaction->isProcessing())
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Adds the columns of later versions to the attempts table
+     */
+    protected function ensurePaymentsTable()
+    {
+        static $checked = false;
+        if ($checked)
+        {
+            return;
+        }
+        $checked = true;
+
+        $table = DB_PREFIX . 'payneteasy_form_payment';
+        if (!$this->db->query("SHOW COLUMNS FROM `{$table}` LIKE 'created'")->num_rows)
+        {
+            $this->db->query("ALTER TABLE `{$table}` ADD `created` INT UNSIGNED NOT NULL DEFAULT 0, ADD `form_url` VARCHAR(1024) NULL, ADD `amount` VARCHAR(32) NULL, ADD `currency` CHAR(3) NULL, ADD KEY `client_id` (`client_id`)");
+        }
     }
 
     /**
@@ -459,13 +621,19 @@ class ModelPaymentPayneteasyForm extends Model
      *
      * @param       Payment         $payment        PaynetEasy payment
      */
-    protected function savePaymentIds(Payment $payment)
+    protected function savePaymentIds(Payment $payment, $form_url = '', $amount = '', $currency = '')
     {
+        $this->ensurePaymentsTable();
+
         $this->db->query
         ("
             INSERT INTO `" . DB_PREFIX . "payneteasy_form_payment`
             SET `paynet_id` = '{$this->db->escape($payment->getPaynetId())}',
-                `client_id` = '{$this->db->escape($payment->getClientId())}'
+                `client_id` = '{$this->db->escape($payment->getClientId())}',
+                `created`   = '" . time() . "',
+                `form_url`  = '{$this->db->escape(substr((string) $form_url, 0, 1024))}',
+                `amount`    = '{$this->db->escape($amount)}',
+                `currency`  = '{$this->db->escape(substr((string) $currency, 0, 3))}'
         ");
     }
 
@@ -515,12 +683,14 @@ class ModelPaymentPayneteasyForm extends Model
         $paynet_payment      = new Payment;
         $paynet_customer     = new Customer;
 
+        // City and street up to 50 characters, postcode up to 10, the phone in the form
+        // the gateway takes: the limits of the gateway. OpenCart keeps the data HTML-escaped.
         $paynet_address
             ->setCountry($opencart_order['payment_iso_code_2'])
-            ->setCity($opencart_order['payment_city'])
-            ->setFirstLine($opencart_order['payment_address_1'])
-            ->setZipCode($opencart_order['payment_postcode'])
-            ->setPhone($opencart_order['telephone'])
+            ->setCity(self::cut($opencart_order['payment_city'], 50))
+            ->setFirstLine(self::cut($opencart_order['payment_address_1'], 50))
+            ->setZipCode(self::cut($opencart_order['payment_postcode'], 10))
+            ->setPhone(self::gatewayPhone($opencart_order['telephone']))
         ;
 
         // The gateway accepts only US and Canada state codes
@@ -531,8 +701,8 @@ class ModelPaymentPayneteasyForm extends Model
 
         $paynet_customer
             ->setEmail($opencart_order['email'])
-            ->setFirstName($opencart_order['firstname'])
-            ->setLastName($opencart_order['lastname'])
+            ->setFirstName(self::cut($opencart_order['firstname'], 50))
+            ->setLastName(self::cut($opencart_order['lastname'], 50))
             ->setIpAddress($opencart_order['ip'])
         ;
 
@@ -569,6 +739,37 @@ class ModelPaymentPayneteasyForm extends Model
         ;
 
         return $paynet_transaction;
+    }
+
+    /**
+     * The phone in the form the gateway takes (6-15 characters), or an empty string
+     *
+     * @param       string      $phone
+     *
+     * @return      string
+     */
+    public static function gatewayPhone($phone)
+    {
+        $phone  = trim(html_entity_decode((string) $phone, ENT_QUOTES, 'UTF-8'));
+        $digits = preg_replace('/\D+/', '', $phone);
+        $phone  = ($digits !== '' && strpos($phone, '+') === 0 ? '+' : '') . $digits;
+
+        return strlen($phone) >= 6 && strlen($phone) <= 15 ? $phone : '';
+    }
+
+    /**
+     * The text (HTML-escaped by OpenCart) as typed, cut to the given number of characters
+     *
+     * @param       string      $text
+     * @param       integer     $length
+     *
+     * @return      string
+     */
+    public static function cut($text, $length)
+    {
+        $text = trim(html_entity_decode((string) $text, ENT_QUOTES, 'UTF-8'));
+
+        return function_exists('mb_substr') ? mb_substr($text, 0, $length, 'UTF-8') : substr($text, 0, $length);
     }
 
     /**
@@ -637,7 +838,10 @@ class ModelPaymentPayneteasyForm extends Model
      */
     protected function getModuleConfigValue($key)
     {
-        return $this->getConfigValue("payneteasy_form_{$key}");
+        // The settings are saved HTML-escaped by OpenCart: the gateway gets them as typed
+        $value = $this->getConfigValue("payneteasy_form_{$key}");
+
+        return is_string($value) ? html_entity_decode($value, ENT_QUOTES, 'UTF-8') : $value;
     }
 
     /**

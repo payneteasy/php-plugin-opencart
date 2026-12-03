@@ -11,7 +11,7 @@
     </div>
 
     <?php if (isset($error_warning)): ?>
-        <div class="warning"><?php echo htmlspecialchars((string) $error_warning, ENT_QUOTES, 'UTF-8'); ?></div>
+        <div class="warning"><?php echo $error_warning; ?></div>
     <?php endif; ?>
 
     <div class="box">
@@ -33,10 +33,10 @@
                             <input
                                 type="text"
                                 name="payneteasy_form_checkout_title"
-                                value="<?php echo htmlspecialchars((string) $payneteasy_form_checkout_title, ENT_QUOTES, 'UTF-8'); ?>"
+                                value="<?php echo $payneteasy_form_checkout_title; ?>"
                             />
                             <?php if (isset($error_payneteasy_form_checkout_title)):?>
-                                <span class="error"><?php echo htmlspecialchars((string) $error_payneteasy_form_checkout_title, ENT_QUOTES, 'UTF-8'); ?></span>
+                                <span class="error"><?php echo $error_payneteasy_form_checkout_title; ?></span>
                             <?php endif; ?>
                         </td>
                     </tr>
@@ -48,10 +48,10 @@
                             <input
                                 type="text"
                                 name="payneteasy_form_end_point"
-                                value="<?php echo htmlspecialchars((string) $payneteasy_form_end_point, ENT_QUOTES, 'UTF-8'); ?>"
+                                value="<?php echo $payneteasy_form_end_point; ?>"
                             />
                             <?php if (isset($error_payneteasy_form_end_point)):?>
-                                <span class="error"><?php echo htmlspecialchars((string) $error_payneteasy_form_end_point, ENT_QUOTES, 'UTF-8'); ?></span>
+                                <span class="error"><?php echo $error_payneteasy_form_end_point; ?></span>
                             <?php endif; ?>
                         </td>
                     </tr>
@@ -62,10 +62,10 @@
                         <td>
                             <input
                                 type="text" name="payneteasy_form_login"
-                                value="<?php echo htmlspecialchars((string) $payneteasy_form_login, ENT_QUOTES, 'UTF-8'); ?>"
+                                value="<?php echo $payneteasy_form_login; ?>"
                             />
                             <?php if (isset($error_payneteasy_form_login)):?>
-                                <span class="error"><?php echo htmlspecialchars((string) $error_payneteasy_form_login, ENT_QUOTES, 'UTF-8'); ?></span>
+                                <span class="error"><?php echo $error_payneteasy_form_login; ?></span>
                             <?php endif; ?>
                         </td>
                     </tr>
@@ -75,13 +75,17 @@
                         </td>
                         <td>
                             <input
-                                type="text"
+                                type="password"
                                 name="payneteasy_form_signing_key"
-                                value="<?php echo htmlspecialchars((string) $payneteasy_form_signing_key, ENT_QUOTES, 'UTF-8'); ?>"
+                                value=""
                                 size="50"
+                                autocomplete="new-password"
                             />
+                            <?php if (!empty($payneteasy_form_signing_key_saved)): ?>
+                                <span class="help"><?php echo $text_signing_key_saved; ?></span>
+                            <?php endif; ?>
                             <?php if (isset($error_payneteasy_form_signing_key)):?>
-                                <span class="error"><?php echo htmlspecialchars((string) $error_payneteasy_form_signing_key, ENT_QUOTES, 'UTF-8'); ?></span>
+                                <span class="error"><?php echo $error_payneteasy_form_signing_key; ?></span>
                             <?php endif; ?>
                         </td>
                     </tr>
@@ -93,11 +97,11 @@
                             <input
                                 type="text"
                                 name="payneteasy_form_sandbox_gateway"
-                                value="<?php echo htmlspecialchars((string) $payneteasy_form_sandbox_gateway, ENT_QUOTES, 'UTF-8'); ?>"
+                                value="<?php echo $payneteasy_form_sandbox_gateway; ?>"
                                 size="50"
                             />
                             <?php if (isset($error_payneteasy_form_sandbox_gateway)):?>
-                                <span class="error"><?php echo htmlspecialchars((string) $error_payneteasy_form_sandbox_gateway, ENT_QUOTES, 'UTF-8'); ?></span>
+                                <span class="error"><?php echo $error_payneteasy_form_sandbox_gateway; ?></span>
                             <?php endif; ?>
                         </td>
                     </tr>
@@ -109,11 +113,11 @@
                             <input
                                 type="text"
                                 name="payneteasy_form_production_gateway"
-                                value="<?php echo htmlspecialchars((string) $payneteasy_form_production_gateway, ENT_QUOTES, 'UTF-8'); ?>"
+                                value="<?php echo $payneteasy_form_production_gateway; ?>"
                                 size="50"
                             />
                             <?php if (isset($error_payneteasy_form_production_gateway)):?>
-                                <span class="error"><?php echo htmlspecialchars((string) $error_payneteasy_form_production_gateway, ENT_QUOTES, 'UTF-8'); ?></span>
+                                <span class="error"><?php echo $error_payneteasy_form_production_gateway; ?></span>
                             <?php endif; ?>
                         </td>
                     </tr>
@@ -211,7 +215,7 @@
                             <input
                                 type="text"
                                 name="payneteasy_form_sort_order"
-                                value="<?php echo htmlspecialchars((string) $payneteasy_form_sort_order, ENT_QUOTES, 'UTF-8'); ?>"
+                                value="<?php echo $payneteasy_form_sort_order; ?>"
                                 size="1"
                             />
                         </td>

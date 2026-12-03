@@ -19,10 +19,10 @@ class ModelPaymentPayneteasyForm extends Model
     }
 
     /**
-     * Delete table for PaynetEasy payment ids
+     * The table of the payment ids is kept: payments in progress still find their order
+     * after the module is installed again
      */
     public function uninstall()
     {
-        $this->db->query("DROP TABLE IF EXISTS `" . DB_PREFIX . "payneteasy_form_payment`;");
     }
 }
