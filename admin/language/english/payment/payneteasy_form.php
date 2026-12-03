@@ -27,5 +27,4 @@ $_['error_production_gateway']          = 'Production gateway required!';
 $_['error_gateway_mode']                = 'Gateway mode required!';
 $_['error_order_success_status']        = 'Order success status required!';
 $_['error_order_failure_status']        = 'Order failure status required!';
-
-
+$_['text_signing_key_saved']            = 'A key is saved: leave the field empty to keep it.';
