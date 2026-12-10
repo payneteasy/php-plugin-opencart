@@ -76,6 +76,44 @@ class ControllerPaymentPaynetEasyForm extends Controller
         // The gateway's server notification: answered with a short text, never redirected
         $is_server_callback = isset($_GET['callback']) && $_GET['callback'] === '1';
 
+        // The gateway returns the customer with a cross-site POST, which carries no SameSite=Lax
+        // shop cookie: the shop would start a new session and the customer would lose the login
+        // and the cart. The request is re-issued as a GET of the same site, and the new session
+        // cookie of this request is not sent. Only the fields that are checked go to the query.
+        // Only a browser is redirected: a notification of the gateway server to an address
+        // without callback=1 (a payment started by an old version) is processed at once.
+        // A browser says so with Sec-Fetch-Mode, older ones with their User-Agent.
+        $is_browser = isset($_SERVER['HTTP_SEC_FETCH_MODE'])
+                    ? $_SERVER['HTTP_SEC_FETCH_MODE'] === 'navigate'
+                    : (isset($_SERVER['HTTP_USER_AGENT']) && stripos($_SERVER['HTTP_USER_AGENT'], 'Mozilla') === 0);
+
+        if (!$is_server_callback && $is_browser && isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_POST))
+        {
+            $fields = array();
+            $posted = array_merge($_GET, $_POST);
+            foreach (array('order_id', 'status', 'orderid', 'paynet-order-id', 'client_orderid', 'merchant_order',
+                           'merchant-order-id', 'control', 'merchant_control', 'amount') as $field)
+            {
+                if (isset($posted[$field]) && is_scalar($posted[$field]))
+                {
+                    $fields[$field] = substr((string) $posted[$field], 0, 255);
+                }
+            }
+
+            header_remove('Set-Cookie');
+            // The address carries the signed fields: it is not kept or passed on
+            header('Cache-Control: no-store');
+            header('Referrer-Policy: no-referrer');
+            if (session_status() === PHP_SESSION_ACTIVE)
+            {
+                session_abort();
+            }
+
+            $target = $this->getSecureLink('payment/payneteasy_form/finish');
+            header('Location: ' . $target . (strpos($target, '?') === false ? '?' : '&') . http_build_query($fields, '', '&'), true, 303);
+            exit;
+        }
+
         try
         {
             $response = $this

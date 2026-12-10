@@ -27,6 +27,12 @@ class ModelPaymentPayneteasyForm extends Model
     const OPEN_ATTEMPT_SECONDS = 900;
 
     /**
+     * Seconds an attempt that the gateway reports as processing or approved still counts for the
+     * order: its form may be open in another tab long after it was started
+     */
+    const OTHER_ATTEMPT_SECONDS = 21600;
+
+    /**
      * Get payment method metadata
      *
      * @param       array       $address        Billing address
@@ -123,7 +129,14 @@ class ModelPaymentPayneteasyForm extends Model
             }
             catch (Exception $e)
             {
-                // No usable answer: a new payment is started
+                // No usable answer: the attempt may be paid, so no new payment is started
+                throw new ResponseException("Order with id '" . (int) $order_id . "' has a payment that can not be checked now");
+            }
+
+            // The attempt is approved: its result is processed by the return or the notification
+            if ($transaction->isApproved())
+            {
+                throw new ResponseException("Order with id '" . (int) $order_id . "' already has an approved payment");
             }
         }
 
@@ -138,7 +151,16 @@ class ModelPaymentPayneteasyForm extends Model
         }
         catch (Exception $e)
         {
-            $this->cancelOrder($opencart_order, "Order '{$order_id}' cancelled, error occured");
+            // Another attempt of the order may still be paid (its form is open in another tab):
+            // the order is cancelled when it has none
+            if (!$this->hasOtherOpenAttempt($opencart_order, ''))
+            {
+                $this->cancelOrder($opencart_order, "Order '{$order_id}' cancelled, error occured");
+            }
+            elseif ($this->countOrderNotes($order_id, 'PaynetEasy: a new payment was not started%') == 0)
+            {
+                $this->addOrderNote($order_id, 0, 'PaynetEasy: a new payment was not started, another payment of the order is open');
+            }
 
             // Nothing was sent: the customer data did not pass the checks of the gateway
             if ($e instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
@@ -224,11 +246,16 @@ class ModelPaymentPayneteasyForm extends Model
         // is still open (the customer may pay in the other tab)
         if (!$paynet_transaction->isApproved() && $this->hasOtherOpenAttempt($opencart_order, (string) $paynet_transaction->getPayment()->getPaynetId()))
         {
-            $this->addOrderNote(
-                $opencart_order['order_id'],
-                0,
-                $this->getPaymentNotePrefix($paynet_transaction->getPayment()->getPaynetId()) . $paynet_transaction->getStatus() . ', another payment of the order is open'
-            );
+            // One note for a payment: a repeated return or notification adds no more
+            $prefix = $this->getPaymentNotePrefix($paynet_transaction->getPayment()->getPaynetId());
+            if ($this->countOrderNotes($opencart_order['order_id'], $prefix . '%another payment of the order is open') == 0)
+            {
+                $this->addOrderNote(
+                    $opencart_order['order_id'],
+                    0,
+                    $prefix . $paynet_transaction->getStatus() . ', another payment of the order is open'
+                );
+            }
 
             return $callback_response;
         }
@@ -322,7 +349,7 @@ class ModelPaymentPayneteasyForm extends Model
     }
 
     /**
-     * True, if the order has another attempt started less than OPEN_ATTEMPT_SECONDS
+     * True, if the order has another attempt started less than OTHER_ATTEMPT_SECONDS
      * ago that the gateway reports as processing or approved. An attempt whose status
      * is not known counts as open.
      *
@@ -341,10 +368,16 @@ class ModelPaymentPayneteasyForm extends Model
             FROM `" . DB_PREFIX . "payneteasy_form_payment`
             WHERE `client_id` = '" . (int) $opencart_order['order_id'] . "'
               AND `paynet_id` <> '{$this->db->escape($paynet_id)}'
-              AND `created` > '" . (time() - self::OPEN_ATTEMPT_SECONDS) . "'
+              AND `created` > '" . (time() - self::OTHER_ATTEMPT_SECONDS) . "'
             ORDER BY `created` DESC
-            LIMIT 3
+            LIMIT 6
         ");
+
+        // More attempts than are checked: an older one may be open
+        if (count($attempts->rows) > 5)
+        {
+            return true;
+        }
 
         foreach ($attempts->rows as $row)
         {
@@ -358,7 +391,7 @@ class ModelPaymentPayneteasyForm extends Model
             }
             catch (Exception $e)
             {
-                // Declined or error is final; no answer: the attempt may still be paid
+                // Declined or filtered is final; any other failure (also an error answer): the attempt may still be paid
                 if (in_array($transaction->getStatus(), array(PaymentTransaction::STATUS_DECLINED, PaymentTransaction::STATUS_FILTERED), true))
                 {
                     continue;
