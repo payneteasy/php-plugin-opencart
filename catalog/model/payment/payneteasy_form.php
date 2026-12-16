@@ -33,6 +33,16 @@ class ModelPaymentPayneteasyForm extends Model
     const OTHER_ATTEMPT_SECONDS = 21600;
 
     /**
+     * Code of the exception about the order lock held by another request
+     */
+    const LOCK_BUSY = 423;
+
+    /**
+     * Text of the note for the merchant about a payment with a result that is not known
+     */
+    const UNKNOWN_RESULT_NOTE = 'PaynetEasy: the result of the payment is not known yet. Check the payment in the PaynetEasy merchant interface.';
+
+    /**
      * Get payment method metadata
      *
      * @param       array       $address        Billing address
@@ -183,11 +193,17 @@ class ModelPaymentPayneteasyForm extends Model
      *
      * @param       integer     $order_id           Order ID
      * @param       array       $callback_data      Callback data from Paynet
+     * @param       boolean     $customer_return    The customer comes back from the payment form
      *
      * @return      CallbackResponse|null           Callback object, null if the order already has a payment result
      */
-    public function finishSale($order_id, array $callback_data)
+    public function finishSale($order_id, array $callback_data, $customer_return = false)
     {
+        // The customer may come back while the payment is still processing (3-D Secure,
+        // bank processing): such a return leaves the order as it is. A server callback
+        // always has a final status.
+        $this->getPaymentProcessor()->setCustomerReturnProcessingAllowed((bool) $customer_return);
+
         // The customer return and the gateway callback may come at the same time:
         // the order is checked and updated by one request at a time
         $this->lockOrder($order_id);
@@ -241,6 +257,12 @@ class ModelPaymentPayneteasyForm extends Model
             ->getPaymentProcessor()
             ->processCustomerReturn($callback_response, $paynet_transaction)
         ;
+
+        // The payment is not finished yet: the order waits for the result
+        if ($paynet_transaction->isProcessing())
+        {
+            return $callback_response;
+        }
 
         // A declined attempt does not cancel the order while another attempt of the order
         // is still open (the customer may pay in the other tab)
@@ -308,6 +330,12 @@ class ModelPaymentPayneteasyForm extends Model
         }
         catch (Exception $e)
         {
+            // An approval that can not be checked now is checked again later (only a request
+            // that passed the signature check gets this far)
+            if ($this->isTemporaryFailure($e))
+            {
+                throw $e;
+            }
             return;
         }
 
@@ -513,7 +541,7 @@ class ModelPaymentPayneteasyForm extends Model
 
         if ((int) $result->row['locked'] !== 1)
         {
-            throw new RuntimeException("Order '" . (int) $order_id . "' is being processed by another request");
+            throw new RuntimeException("Order '" . (int) $order_id . "' is being processed by another request", self::LOCK_BUSY);
         }
     }
 
@@ -537,6 +565,199 @@ class ModelPaymentPayneteasyForm extends Model
     protected function getOrderLockName($order_id)
     {
         return substr(DB_DATABASE . '.' . DB_PREFIX, 0, 30) . 'payneteasy_order_' . (int) $order_id;
+    }
+
+    /**
+     * True, if the request carries the gateway signature for this order: the status, the payment
+     * id and the order id are signed with the key of the shop. A request without it is not
+     * from the gateway.
+     *
+     * @param       integer     $order_id           Order ID of the address
+     * @param       array       $callback_data      Request fields
+     *
+     * @return      boolean
+     */
+    public function isSignedRequest($order_id, array $callback_data)
+    {
+        try
+        {
+            $response = new CallbackResponse($callback_data);
+            $key      = (string) $this->getModuleConfigValue('signing_key');
+            $control  = (string) $response->getControlCode();
+
+            if (    $key === ''
+                ||  (string) $response->getPaymentClientId() !== (string) (int) $order_id
+                ||  $control === ''
+                ||  !hash_equals(sha1($response->getStatus() . $response->getPaymentPaynetId() .
+                                      $response->getPaymentClientId() . $key), $control))
+            {
+                return false;
+            }
+
+            // The signed ids are joined without a separator: the payment must be one of this order
+            try
+            {
+                $this->ensurePaymentsTable();
+                $known = $this->db->query
+                ("
+                    SELECT COUNT(*) AS `total`
+                    FROM `" . DB_PREFIX . "payneteasy_form_payment`
+                    WHERE `client_id` = '" . (int) $order_id . "'
+                      AND `paynet_id` = '{$this->db->escape((string) $response->getPaymentPaynetId())}'
+                ");
+            }
+            catch (Exception $e)
+            {
+                // The attempts can not be read now: the signature is valid, the gateway sends it again
+                return true;
+            }
+
+            return (int) $known->row['total'] > 0;
+        }
+        catch (Exception $e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * True, if the signed request could not be processed now and the result may still come:
+     * the order lock is busy, the status request failed or the gateway does not confirm
+     * the approval yet. Data that do not match the payment are final.
+     *
+     * @param       Exception       $exception
+     *
+     * @return      boolean
+     */
+    public function isTemporaryFailure(Exception $exception)
+    {
+        if ($exception instanceof RuntimeException && $exception->getCode() === self::LOCK_BUSY)
+        {
+            return true;
+        }
+
+        // A failure of the database (PHP 8.1+ throws it): the result may still be recorded
+        if ($exception instanceof \mysqli_sql_exception || $exception instanceof \PDOException)
+        {
+            return true;
+        }
+
+        if (!$exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException)
+        {
+            // Not a check of the data: a failure of the shop or of the request
+            return !$exception instanceof ResponseException && !$exception instanceof RuntimeException;
+        }
+
+        // The status request did not go through
+        if ($exception->getPrevious() !== null)
+        {
+            return true;
+        }
+
+        // The gateway does not report the payment as approved yet. An error answer to the status
+        // request lists all fields, the status among them: it is temporary too. A lost approval
+        // costs more than a few repeated notifications.
+        return (bool) preg_match('/not confirmed by the gateway: (.*, )?status(,|$)/', $exception->getMessage());
+    }
+
+    /**
+     * Adds the note about a payment with a result that is not known, once for the order
+     *
+     * @param       integer     $order_id       Order ID
+     */
+    public function noteUnknownResult($order_id)
+    {
+        try
+        {
+            // Under the lock of the order: the gateway notification may give the result right now
+            $this->lockOrder($order_id);
+        }
+        catch (Exception $e)
+        {
+            return;
+        }
+
+        try
+        {
+            $this->load->model('checkout/order');
+            $opencart_order = $this->model_checkout_order->getOrder($order_id);
+
+            if (    !empty($opencart_order)
+                &&  $this->isAwaitingPayment($opencart_order)
+                &&  $this->countOrderNotes($order_id, self::UNKNOWN_RESULT_NOTE) == 0)
+            {
+                $this->addOrderNote($order_id, 0, self::UNKNOWN_RESULT_NOTE);
+            }
+        }
+        catch (Exception $e)
+        {
+            $this->log->write('PaynetEasy: the note for the merchant was not added to order ' . (int) $order_id);
+        }
+        finally
+        {
+            $this->unlockOrder($order_id);
+        }
+    }
+
+    /**
+     * True, if the order has got a payment result (it does not wait for payment any more)
+     *
+     * @param       integer     $order_id       Order ID
+     *
+     * @return      boolean
+     */
+    public function hasPaymentResult($order_id)
+    {
+        $this->load->model('checkout/order');
+        $opencart_order = $this->model_checkout_order->getOrder($order_id);
+
+        return !empty($opencart_order) && !$this->isAwaitingPayment($opencart_order);
+    }
+
+    /**
+     * True, if the gateway approved a payment of the order after the order got its result:
+     * the order history has the note about it
+     *
+     * @param       integer     $order_id       Order ID
+     *
+     * @return      boolean
+     */
+    public function hasLateApproval($order_id)
+    {
+        return $this->countOrderNotes($order_id, $this->getPaymentNotePrefix('%') . 'was approved, but the order already had a payment result%') > 0;
+    }
+
+    /**
+     * Result of the order for the page of a start that was refused: 'paid', 'failed',
+     * 'missing' (no such order of this module) or 'unknown' (the result may still come)
+     *
+     * @param       integer     $order_id       Order ID
+     *
+     * @return      string
+     */
+    public function getStartRefusalKind($order_id)
+    {
+        $this->load->model('checkout/order');
+        $opencart_order = $this->model_checkout_order->getOrder($order_id);
+
+        if (empty($opencart_order) || !isset($opencart_order['payment_code']) || $opencart_order['payment_code'] !== 'payneteasy_form')
+        {
+            return 'missing';
+        }
+
+        $status = (int) $opencart_order['order_status_id'];
+
+        if ($status === (int) $this->getModuleConfigValue('order_success_status'))
+        {
+            return 'paid';
+        }
+
+        if ($status === (int) $this->getModuleConfigValue('order_failure_status'))
+        {
+            return 'failed';
+        }
+
+        return 'unknown';
     }
 
     /**

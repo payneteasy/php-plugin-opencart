@@ -3,6 +3,14 @@
 class ControllerPaymentPaynetEasyForm extends Controller
 {
     /**
+     * Times the page of a payment that is not finished opens itself again, every
+     * WAIT_SECONDS seconds; then the customer sees that the result is not known yet
+     */
+    const MAX_WAIT_PAGES = 12;
+
+    const WAIT_SECONDS = 10;
+
+    /**
      * Display "Continue" button on checkout form
      */
     public function index()
@@ -44,6 +52,26 @@ class ControllerPaymentPaynetEasyForm extends Controller
         catch (Exception $exception)
         {
             $this->logException($exception);
+
+            // The order has a result, a payment that can not be checked now, or a start of
+            // another request: the customer must not pay again for an order that may be paid
+            if (    $exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ResponseException
+                || ($exception instanceof RuntimeException && $exception->getCode() === ModelPaymentPayneteasyForm::LOCK_BUSY))
+            {
+                switch ($this->model_payment_payneteasy_form->getStartRefusalKind($order_id))
+                {
+                    case 'paid':
+                        $this->successRedirect();
+                    case 'failed':
+                    case 'missing':
+                        // Nothing to pay here (also a start that failed and cancelled the order)
+                        $this->errorRedirect('text_technical_error');
+                }
+
+                $this->messagePage('text_payment_processing_title', 'text_result_unknown');
+                return;
+            }
+
             // The customer data did not pass the checks of the gateway (phone, address)
             $this->errorRedirect($exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
                                  && $exception->getCode() === ModelPaymentPayneteasyForm::DATA_ERROR
@@ -114,28 +142,58 @@ class ControllerPaymentPaynetEasyForm extends Controller
             exit;
         }
 
+        // A request with the signature of the gateway: a failure to process it now is
+        // temporary and the result may still come
+        $is_signed = $this->model_payment_payneteasy_form->isSignedRequest($order_id, $callback);
+
+        // The notification of a payment started by an old version comes without callback=1:
+        // a request that is not from a browser is answered like a notification
+        if (!$is_server_callback && !$is_browser)
+        {
+            $is_server_callback = true;
+        }
+
         try
         {
             $response = $this
                 ->model_payment_payneteasy_form
-                ->finishSale($order_id, $callback)
+                ->finishSale($order_id, $callback, !$is_server_callback)
             ;
         }
         catch (Exception $exception)
         {
             $this->logException($exception);
 
+            $temporary = $is_signed && $this->model_payment_payneteasy_form->isTemporaryFailure($exception);
+
+            // The gateway repeats the notification that the shop could not process now
             if ($is_server_callback)
             {
-                $this->answerServerCallback(false);
+                $this->answerServerCallback($temporary ? 503 : 400);
             }
 
-            $this->errorRedirect('text_technical_error');
+            // The payment may exist: the customer waits for the result, a new payment is not offered
+            if ($temporary)
+            {
+                $this->waitPage($order_id, $callback);
+                return;
+            }
+
+            $this->resultUnknownPage($order_id, $is_signed);
+            return;
         }
 
         if ($is_server_callback)
         {
-            $this->answerServerCallback(true);
+            // A payment that is not finished yet is not the result: the gateway sends it again
+            $this->answerServerCallback($response !== null && $response->isProcessing() ? 503 : 200);
+        }
+
+        // The customer came back before the payment was finished
+        if ($response !== null && $response->isProcessing())
+        {
+            $this->waitPage($order_id, $callback);
+            return;
         }
 
         // The order already has a payment result (repeated return or callback):
@@ -154,6 +212,12 @@ class ControllerPaymentPaynetEasyForm extends Controller
             {
                 $this->successRedirect();
             }
+            elseif ($this->model_payment_payneteasy_form->hasLateApproval($order_id))
+            {
+                // A payment was approved after the order got its result: the shop checks it
+                $this->resultUnknownPage($order_id, false);
+                return;
+            }
             else
             {
                 $this->errorRedirect('text_payment_not_passed');
@@ -167,6 +231,24 @@ class ControllerPaymentPaynetEasyForm extends Controller
         {
             $this->log->write("PaynetEasy: payment of order {$order_id} is not approved, status '" .
                               preg_replace('/[^a-z_-]/i', '', (string) $response->getStatus()) . "'");
+
+            // Another payment of the order is still open (the order waits for it) or has paid it
+            // meanwhile: no new payment is offered
+            switch ($this->model_payment_payneteasy_form->getStartRefusalKind($order_id))
+            {
+                case 'paid':
+                    $this->successRedirect();
+                case 'unknown':
+                    $this->resultUnknownPage($order_id, false);
+                    return;
+            }
+
+            if ($this->model_payment_payneteasy_form->hasLateApproval($order_id))
+            {
+                $this->resultUnknownPage($order_id, false);
+                return;
+            }
+
             $this->errorRedirect('text_payment_not_passed');
         }
     }
@@ -174,18 +256,126 @@ class ControllerPaymentPaynetEasyForm extends Controller
     /**
      * Answers the gateway's server notification and ends the request
      *
-     * @param       bool        $ok         The notification was processed
+     * @param       integer     $code       200: processed, 503: send it again, 400: not accepted
      */
-    protected function answerServerCallback($ok)
+    protected function answerServerCallback($code)
     {
+        $lines = array(200 => 'HTTP/1.1 200 OK', 503 => 'HTTP/1.1 503 Service Unavailable', 400 => 'HTTP/1.1 400 Bad Request');
+        $code  = isset($lines[$code]) ? $code : 400;
+
         if (!headers_sent())
         {
-            header($ok ? 'HTTP/1.1 200 OK' : 'HTTP/1.1 400 Bad Request');
+            header($lines[$code]);
             header('Content-Type: text/plain; charset=UTF-8');
+            if ($code === 503)
+            {
+                header('Retry-After: 60');
+            }
         }
 
-        echo $ok ? 'OK' : 'ERROR';
+        echo $code === 200 ? 'OK' : ($code === 503 ? 'RETRY' : 'ERROR');
         exit;
+    }
+
+    /**
+     * The page of a payment that is not finished: it opens itself again a few times and
+     * then says that the result is not known yet
+     *
+     * @param       integer     $order_id       Order ID
+     * @param       array       $callback       Signed fields of the return
+     */
+    protected function waitPage($order_id, array $callback)
+    {
+        $shown = isset($this->request->get['pne_wait']) ? max(0, (int) $this->request->get['pne_wait']) : 0;
+
+        if ($shown >= self::MAX_WAIT_PAGES)
+        {
+            $this->resultUnknownPage($order_id, true);
+            return;
+        }
+
+        // The same signed fields: the order may get its result from the gateway notification
+        $fields = array('order_id' => (int) $order_id);
+        foreach (array('status', 'orderid', 'paynet-order-id', 'client_orderid', 'merchant_order',
+                       'merchant-order-id', 'control', 'merchant_control', 'amount') as $field)
+        {
+            if (isset($callback[$field]))
+            {
+                $fields[$field] = substr($callback[$field], 0, 255);
+            }
+        }
+        $fields['pne_wait'] = $shown + 1;
+
+        $target = $this->getSecureLink('payment/payneteasy_form/finish');
+        header('Cache-Control: no-store');
+        header('Referrer-Policy: no-referrer');
+        header('Refresh: ' . self::WAIT_SECONDS . '; url=' . $target . (strpos($target, '?') === false ? '?' : '&') . http_build_query($fields, '', '&'));
+
+        $this->messagePage('text_payment_processing_title', 'text_payment_processing');
+    }
+
+    /**
+     * The page of a payment with a result that is not known: the order is not changed,
+     * the merchant gets a note when the request was signed by the gateway
+     *
+     * @param       integer     $order_id       Order ID
+     * @param       boolean     $signed         The request has the signature of the gateway
+     */
+    protected function resultUnknownPage($order_id, $signed)
+    {
+        $own_order = isset($this->session->data['order_id'])
+                  && (int) $this->session->data['order_id'] === (int) $order_id;
+
+        // Nobody waits for the result of another order
+        if (!$own_order && !$signed)
+        {
+            $this->redirect($this->getSecureLink('common/home'));
+        }
+
+        if ($signed)
+        {
+            $this->model_payment_payneteasy_form->noteUnknownResult($order_id);
+        }
+
+        header('Cache-Control: no-store');
+        header('Referrer-Policy: no-referrer');
+
+        $this->messagePage('text_payment_processing_title', 'text_result_unknown');
+    }
+
+    /**
+     * A page of the shop with one of the fixed texts
+     *
+     * @param       string      $title_key      Language key of the heading
+     * @param       string      $text_key       Language key of the text
+     */
+    protected function messagePage($title_key, $text_key)
+    {
+        $this->document->setTitle($this->language->get($title_key));
+
+        $this->data['heading_title']            = $this->language->get('heading_title');
+        $this->data['text_payment_failed']      = $this->language->get($title_key);
+        $this->data['text_payment_fail_reason'] = $this->language->get($text_key);
+
+        $this->data['button_continue']          = $this->language->get('button_continue');
+        $this->data['continue']                 = $this->getSecureLink('common/home');
+
+        // No link to the page of a failed payment: the result is not known
+        $this->setTemplateBreadcrumb('text_home', 'common/home', false);
+
+        $this->template = $this->getTemplatePath('payneteasy_form_error.php');
+
+        $this->children = array
+        (
+            'common/column_left',
+            'common/column_right',
+            'common/content_top',
+            'common/content_bottom',
+            'common/footer',
+            'common/header'
+        );
+
+        $this->response->setOutput($this->render());
     }
 
     /**
@@ -233,7 +423,7 @@ class ControllerPaymentPaynetEasyForm extends Controller
     /**
      * Redirect to page with error message
      *
-     * @param       strign      $message_key        Error message language key
+     * @param       string      $message_key        Error message language key
      */
     protected function errorRedirect($message_key)
     {
