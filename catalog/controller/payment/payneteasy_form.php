@@ -49,7 +49,7 @@ class ControllerPaymentPaynetEasyForm extends Controller
                 ->startSale($order_id, $redirect_url)
             ;
         }
-        catch (Exception $exception)
+        catch (\Throwable $exception)
         {
             $this->logException($exception);
 
@@ -72,7 +72,8 @@ class ControllerPaymentPaynetEasyForm extends Controller
                 return;
             }
 
-            // The customer data did not pass the checks of the gateway (phone, address)
+            // The customer data did not pass the checks of the gateway (phone, address); settings
+            // of the module that do not allow a payment get the neutral text
             $this->errorRedirect($exception instanceof \PaynetEasy\PaynetEasyApi\Exception\ValidationException
                                  && $exception->getCode() === ModelPaymentPayneteasyForm::DATA_ERROR
                                  ? 'text_data_error' : 'text_technical_error');
@@ -142,16 +143,25 @@ class ControllerPaymentPaynetEasyForm extends Controller
             exit;
         }
 
-        // A request with the signature of the gateway: a failure to process it now is
-        // temporary and the result may still come
-        $is_signed = $this->model_payment_payneteasy_form->isSignedRequest($order_id, $callback);
-
         // The notification of a payment started by an old version comes without callback=1:
         // a request that is not from a browser is answered like a notification
         if (!$is_server_callback && !$is_browser)
         {
             $is_server_callback = true;
         }
+
+        // A notification that ends before it is answered (the database layer of older PHP versions
+        // stops the request on an error) is repeated by the gateway: the answer is 503 until the
+        // result is known
+        if ($is_server_callback && !headers_sent())
+        {
+            http_response_code(503);
+            header('Retry-After: 60');
+        }
+
+        // A request with the signature of the gateway: a failure to process it now is
+        // temporary and the result may still come
+        $is_signed = $this->model_payment_payneteasy_form->isSignedRequest($order_id, $callback);
 
         try
         {
@@ -160,7 +170,7 @@ class ControllerPaymentPaynetEasyForm extends Controller
                 ->finishSale($order_id, $callback, !$is_server_callback)
             ;
         }
-        catch (Exception $exception)
+        catch (\Throwable $exception)
         {
             $this->logException($exception);
 
@@ -185,8 +195,9 @@ class ControllerPaymentPaynetEasyForm extends Controller
 
         if ($is_server_callback)
         {
-            // A payment that is not finished yet is not the result: the gateway sends it again
-            $this->answerServerCallback($response !== null && $response->isProcessing() ? 503 : 200);
+            // Processed: also a notification that the payment is still processing (the order waits,
+            // the gateway sends the final result in its own notification)
+            $this->answerServerCallback(200);
         }
 
         // The customer came back before the payment was finished
@@ -266,10 +277,15 @@ class ControllerPaymentPaynetEasyForm extends Controller
         if (!headers_sent())
         {
             header($lines[$code]);
+            http_response_code($code);
             header('Content-Type: text/plain; charset=UTF-8');
             if ($code === 503)
             {
                 header('Retry-After: 60');
+            }
+            else
+            {
+                header_remove('Retry-After');
             }
         }
 
@@ -521,9 +537,9 @@ class ControllerPaymentPaynetEasyForm extends Controller
     /**
      * Log exception
      *
-     * @param       Exception       $exception      Exception to log
+     * @param       \Throwable      $exception      Exception to log
      */
-    protected function logException(Exception $exception)
+    protected function logException(\Throwable $exception)
     {
         // Short facts only: no stack trace with request data
         $this->log->write('PaynetEasy: ' . get_class($exception) . ': ' . $exception->getMessage());
