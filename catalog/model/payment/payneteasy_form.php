@@ -22,6 +22,11 @@ class ModelPaymentPayneteasyForm extends Model
     const DATA_ERROR = 4220;
 
     /**
+     * Code of the exception about settings of the module that do not allow a payment
+     */
+    const CONFIG_ERROR = 4221;
+
+    /**
      * Seconds a started payment form is opened again instead of a new sale
      */
     const OPEN_ATTEMPT_SECONDS = 900;
@@ -72,6 +77,10 @@ class ModelPaymentPayneteasyForm extends Model
      */
     public function startSale($order_id, $redirect_url)
     {
+        // The table is brought up to date before the order lock is taken (the change of the table
+        // takes a lock of its own)
+        $this->ensurePaymentsTable();
+
         // A double click, "Back" and "Continue" again, two tabs: one request at a time,
         // and a form started a few minutes ago for the same amount is opened again
         $this->lockOrder($order_id);
@@ -108,8 +117,15 @@ class ModelPaymentPayneteasyForm extends Model
             throw new ResponseException("Order with id '" . (int) $order_id . "' already has a payment result");
         }
 
+        // Settings that do not allow a payment are the shop's problem, not the customer's data
+        $this->assertSettings();
+
         $this->ensurePaymentsTable();
         $amount = $this->getOrderAmount($opencart_order);
+
+        // An older attempt of the order may be approved while its return and its notification have
+        // not been recorded: the order is paid with it, neither a new form nor an open one is given
+        $processing = $this->checkOlderAttempts($opencart_order);
 
         $open = $this->db->query
         ("
@@ -119,9 +135,16 @@ class ModelPaymentPayneteasyForm extends Model
               AND `created` > '" . (time() - self::OPEN_ATTEMPT_SECONDS) . "'
               AND `amount` = '{$this->db->escape($amount)}'
               AND `currency` = '{$this->db->escape($opencart_order['currency_code'])}'
+              AND (`final` IS NULL OR `final` = '')
             ORDER BY `created` DESC
             LIMIT 1
         ");
+        // The form of an attempt the gateway has just reported as processing is opened again
+        if (!empty($open->row['form_url']) && strpos($open->row['form_url'], 'https://') === 0 && in_array((string) $open->row['paynet_id'], $processing, true))
+        {
+            return $open->row['form_url'];
+        }
+
         // Only a form the gateway still reports as open
         if (!empty($open->row['form_url']) && strpos($open->row['form_url'], 'https://') === 0)
         {
@@ -131,22 +154,32 @@ class ModelPaymentPayneteasyForm extends Model
 
             try
             {
-                $this->getPaymentProcessor()->executeQuery('status', $transaction);
+                $response = $this->getPaymentProcessor()->executeQuery('status', $transaction);
                 if ($transaction->isProcessing())
                 {
                     return $open->row['form_url'];
                 }
             }
-            catch (Exception $e)
+            catch (\Throwable $e)
             {
                 // No usable answer: the attempt may be paid, so no new payment is started
                 throw new ResponseException("Order with id '" . (int) $order_id . "' has a payment that can not be checked now");
             }
 
-            // The attempt is approved: its result is processed by the return or the notification
+            // The attempt is approved: the order is paid with it (an approval of another operation,
+            // a cancel of the sale, is checked by the shop)
             if ($transaction->isApproved())
             {
+                if ($this->isSaleAnswer($response))
+                {
+                    $this->recordApprovedPayment($opencart_order, (string) $open->row['paynet_id']);
+                }
                 throw new ResponseException("Order with id '" . (int) $order_id . "' already has an approved payment");
+            }
+
+            if ($this->isSaleAnswer($response))
+            {
+                $this->rememberFinalStatus($order_id, (string) $open->row['paynet_id'], $transaction->getStatus());
             }
         }
 
@@ -159,7 +192,7 @@ class ModelPaymentPayneteasyForm extends Model
                 ->executeQuery('sale-form', $paynet_transaction)
             ;
         }
-        catch (Exception $e)
+        catch (\Throwable $e)
         {
             // Another attempt of the order may still be paid (its form is open in another tab):
             // the order is cancelled when it has none
@@ -193,16 +226,19 @@ class ModelPaymentPayneteasyForm extends Model
      *
      * @param       integer     $order_id           Order ID
      * @param       array       $callback_data      Callback data from Paynet
-     * @param       boolean     $customer_return    The customer comes back from the payment form
+     * @param       boolean     $customer_return    The customer comes back from the payment form (both kinds of request are handled alike)
      *
      * @return      CallbackResponse|null           Callback object, null if the order already has a payment result
      */
     public function finishSale($order_id, array $callback_data, $customer_return = false)
     {
         // The customer may come back while the payment is still processing (3-D Secure,
-        // bank processing): such a return leaves the order as it is. A server callback
-        // always has a final status.
-        $this->getPaymentProcessor()->setCustomerReturnProcessingAllowed((bool) $customer_return);
+        // bank processing), and the gateway may notify about it: such a request leaves the
+        // order as it is
+        $this->getPaymentProcessor()->setCustomerReturnProcessingAllowed(true);
+
+        // The table is brought up to date before the order lock is taken
+        $this->ensurePaymentsTable();
 
         // The customer return and the gateway callback may come at the same time:
         // the order is checked and updated by one request at a time
@@ -210,7 +246,7 @@ class ModelPaymentPayneteasyForm extends Model
 
         try
         {
-            return $this->finishLockedSale($order_id, $callback_data);
+            return $this->finishLockedSale($order_id, $callback_data, (bool) $customer_return);
         }
         finally
         {
@@ -223,16 +259,29 @@ class ModelPaymentPayneteasyForm extends Model
      *
      * @param       integer     $order_id           Order ID
      * @param       array       $callback_data      Callback data from Paynet
+     * @param       boolean     $customer_return    The customer comes back from the payment form
      *
      * @return      CallbackResponse|null           Callback object, null if the order already has a payment result
      */
-    protected function finishLockedSale($order_id, array $callback_data)
+    protected function finishLockedSale($order_id, array $callback_data, $customer_return = false)
     {
         $this->load->model('checkout/order');
 
         $opencart_order     = $this->model_checkout_order->getOrder($order_id);
 
         $this->assertOwnOrder($opencart_order, $order_id);
+
+        // A signed notification of the gateway about another operation of a payment of the order (a
+        // refund, a chargeback, a cancel) is not the result of the payment: the order is not changed,
+        // the merchant gets a note. The customer return has no operation.
+        $type = isset($callback_data['type']) && is_scalar($callback_data['type']) ? strtolower(trim((string) $callback_data['type'])) : '';
+        if (    !$customer_return && in_array($type, array('reversal', 'chargeback', 'cancel', 'void'), true)
+            &&  $this->hasGatewaySignature($order_id, $callback_data) && $this->isPaymentOfOrder($order_id, $callback_data))
+        {
+            $this->noteOtherOperation($opencart_order, $callback_data, $type);
+
+            return null;
+        }
 
         // Only an order waiting for payment changes its state,
         // the request data is not used for other orders
@@ -262,6 +311,12 @@ class ModelPaymentPayneteasyForm extends Model
         if ($paynet_transaction->isProcessing())
         {
             return $callback_response;
+        }
+
+        if (!$paynet_transaction->isApproved())
+        {
+            // The status of the return or the notification has passed the signature check of the library
+            $this->rememberFinalStatus($order_id, (string) $paynet_transaction->getPayment()->getPaynetId(), $paynet_transaction->getStatus(), true);
         }
 
         // A declined attempt does not cancel the order while another attempt of the order
@@ -328,7 +383,7 @@ class ModelPaymentPayneteasyForm extends Model
                 ->processCustomerReturn(new CallbackResponse($callback_data), $paynet_transaction)
             ;
         }
-        catch (Exception $e)
+        catch (\Throwable $e)
         {
             // An approval that can not be checked now is checked again later (only a request
             // that passed the signature check gets this far)
@@ -397,11 +452,13 @@ class ModelPaymentPayneteasyForm extends Model
             WHERE `client_id` = '" . (int) $opencart_order['order_id'] . "'
               AND `paynet_id` <> '{$this->db->escape($paynet_id)}'
               AND `created` > '" . (time() - self::OTHER_ATTEMPT_SECONDS) . "'
+              AND (`final` IS NULL OR `final` = '')
             ORDER BY `created` DESC
             LIMIT 6
         ");
 
-        // More attempts than are checked: an older one may be open
+        // More attempts than are checked: an older one may be open (attempts already known to
+        // be declined are not counted)
         if (count($attempts->rows) > 5)
         {
             return true;
@@ -415,9 +472,9 @@ class ModelPaymentPayneteasyForm extends Model
 
             try
             {
-                $this->getPaymentProcessor()->executeQuery('status', $transaction);
+                $response = $this->getPaymentProcessor()->executeQuery('status', $transaction);
             }
-            catch (Exception $e)
+            catch (\Throwable $e)
             {
                 // Declined or filtered is final; any other failure (also an error answer): the attempt may still be paid
                 if (in_array($transaction->getStatus(), array(PaymentTransaction::STATUS_DECLINED, PaymentTransaction::STATUS_FILTERED), true))
@@ -430,6 +487,11 @@ class ModelPaymentPayneteasyForm extends Model
             if ($transaction->isApproved() || $transaction->isProcessing())
             {
                 return true;
+            }
+
+            if ($this->isSaleAnswer($response))
+            {
+                $this->rememberFinalStatus($opencart_order['order_id'], (string) $row['paynet_id'], $transaction->getStatus());
             }
         }
 
@@ -446,12 +508,294 @@ class ModelPaymentPayneteasyForm extends Model
         {
             return;
         }
-        $checked = true;
 
-        $table = DB_PREFIX . 'payneteasy_form_payment';
-        if (!$this->db->query("SHOW COLUMNS FROM `{$table}` LIKE 'created'")->num_rows)
+        if ($this->hasPaymentsColumn('created') && $this->hasPaymentsColumn('final'))
         {
-            $this->db->query("ALTER TABLE `{$table}` ADD `created` INT UNSIGNED NOT NULL DEFAULT 0, ADD `form_url` VARCHAR(1024) NULL, ADD `amount` VARCHAR(32) NULL, ADD `currency` CHAR(3) NULL, ADD KEY `client_id` (`client_id`)");
+            $checked = true;
+            return;
+        }
+
+        // Two requests right after an update change the table one after the other
+        $table = DB_PREFIX . 'payneteasy_form_payment';
+        $lock  = $this->db->escape(substr(DB_DATABASE . '.' . DB_PREFIX, 0, 30) . 'payneteasy_schema');
+        if ((int) $this->db->query("SELECT GET_LOCK('{$lock}', 10) AS `locked`")->row['locked'] !== 1)
+        {
+            throw new RuntimeException('The table of the payment attempts is being changed by another request', self::LOCK_BUSY);
+        }
+
+        try
+        {
+            if (!$this->hasPaymentsColumn('created'))
+            {
+                $this->db->query("ALTER TABLE `{$table}` ADD `created` INT UNSIGNED NOT NULL DEFAULT 0, ADD `form_url` VARCHAR(1024) NULL, ADD `amount` VARCHAR(32) NULL, ADD `currency` CHAR(3) NULL, ADD KEY `client_id` (`client_id`)");
+            }
+            // The final status of an attempt that the gateway has reported (declined or filtered)
+            if (!$this->hasPaymentsColumn('final'))
+            {
+                $this->db->query("ALTER TABLE `{$table}` ADD `final` VARCHAR(16) NULL");
+            }
+        }
+        finally
+        {
+            $this->db->query("SELECT RELEASE_LOCK('{$lock}')");
+        }
+
+        $checked = true;
+    }
+
+    /**
+     * True, if the attempts table has the column
+     *
+     * @param       string      $column         Column name
+     *
+     * @return      boolean
+     */
+    protected function hasPaymentsColumn($column)
+    {
+        return (bool) $this->db->query("SHOW COLUMNS FROM `" . DB_PREFIX . "payneteasy_form_payment` LIKE '{$this->db->escape($column)}'")->num_rows;
+    }
+
+    /**
+     * Keeps the final status of an attempt (declined or filtered; an error only when the gateway
+     * has signed it): it is not asked again and does not count as an attempt that may still be paid
+     *
+     * @param       integer     $order_id       Order ID
+     * @param       string      $paynet_id      PaynetEasy payment id
+     * @param       string      $status         Status of the attempt
+     * @param       boolean     $signed         The status comes from a request signed by the gateway
+     */
+    protected function rememberFinalStatus($order_id, $paynet_id, $status, $signed = false)
+    {
+        $final = array(PaymentTransaction::STATUS_DECLINED, PaymentTransaction::STATUS_FILTERED);
+        if ($signed)
+        {
+            $final[] = PaymentTransaction::STATUS_ERROR;
+        }
+
+        if (!in_array($status, $final, true) || !ctype_digit((string) $paynet_id))
+        {
+            return;
+        }
+
+        try
+        {
+            $this->ensurePaymentsTable();
+            $this->db->query
+            ("
+                UPDATE `" . DB_PREFIX . "payneteasy_form_payment`
+                SET `final` = '{$this->db->escape($status)}'
+                WHERE `client_id` = '" . (int) $order_id . "'
+                  AND `paynet_id` = '{$this->db->escape((string) $paynet_id)}'
+            ");
+        }
+        catch (\Throwable $e)
+        {
+            // Only a saving of requests: the attempt is asked again next time
+        }
+    }
+
+    /**
+     * Asks the gateway for the older attempts of the order that may still be paid, before a new
+     * payment is started. An approved one pays the order; one that can not be checked now
+     * stops the new payment (it may be paid).
+     *
+     * @param       array       $opencart_order     OpenCart order
+     *
+     * @return      array                           Gateway ids of the attempts the gateway reports as processing
+     *
+     * @throws      ResponseException               The order is paid now, or an attempt can not be checked
+     */
+    protected function checkOlderAttempts(array $opencart_order)
+    {
+        $processing = array();
+
+        $order_id = (int) $opencart_order['order_id'];
+
+        $attempts = $this->db->query
+        ("
+            SELECT `paynet_id`
+            FROM `" . DB_PREFIX . "payneteasy_form_payment`
+            WHERE `client_id` = '{$order_id}'
+              AND `created` > '" . (time() - self::OTHER_ATTEMPT_SECONDS) . "'
+              AND (`final` IS NULL OR `final` = '')
+            ORDER BY `created` DESC
+            LIMIT 6
+        ");
+
+        // Five attempts are checked at a time (their final statuses are kept, so the next request goes
+        // on with the older ones); an attempt that is not checked yet may be paid
+        foreach (array_slice($attempts->rows, 0, 5) as $row)
+        {
+            $paynet_id   = (string) $row['paynet_id'];
+            $transaction = $this->getPaynetTransaction($opencart_order);
+            $transaction->getPayment()->setPaynetId($paynet_id);
+            $transaction->setStatus(PaymentTransaction::STATUS_PROCESSING);
+
+            try
+            {
+                $response = $this->getPaymentProcessor()->executeQuery('status', $transaction);
+            }
+            catch (\Throwable $e)
+            {
+                // An answer that did not pass the checks (also an error answer with a declined status)
+                // does not show that the sale was declined: it may be paid
+                throw new ResponseException("Order with id '{$order_id}' has a payment that can not be checked now");
+            }
+
+            // The library has checked the amount and the currency of the approval: an approval of
+            // the sale itself (not of a cancel of it) pays the order
+            if ($transaction->isApproved() && $this->isSaleAnswer($response))
+            {
+                $this->recordApprovedPayment($opencart_order, $paynet_id);
+                throw new ResponseException("Order with id '{$order_id}' already has an approved payment");
+            }
+
+            if ($transaction->isApproved())
+            {
+                // Approved operation that is not the sale: the shop checks the payment
+                throw new ResponseException("Order with id '{$order_id}' has a payment that must be checked");
+            }
+
+            // An answer about another operation (a refund or a cancel, declined or still processing)
+            // says nothing about the sale, which may be paid: the shop checks it
+            if (!$this->isSaleAnswer($response))
+            {
+                throw new ResponseException("Order with id '{$order_id}' has a payment that must be checked");
+            }
+
+            if ($transaction->isProcessing())
+            {
+                $processing[] = $paynet_id;
+                continue;
+            }
+
+            // A decline of the sale itself is final
+            $this->rememberFinalStatus($order_id, $paynet_id, $transaction->getStatus());
+        }
+
+        if (count($attempts->rows) > 5)
+        {
+            throw new ResponseException("Order with id '{$order_id}' has more payments than can be checked now");
+        }
+
+        return $processing;
+    }
+
+    /**
+     * True, if the status answer is about the sale itself (an answer without the operation is the sale)
+     *
+     * @param       mixed       $response       Status answer
+     *
+     * @return      boolean
+     */
+    protected function isSaleAnswer($response)
+    {
+        if (!is_object($response) && !is_array($response))
+        {
+            return false;
+        }
+
+        $type = isset($response['transaction-type']) && is_scalar($response['transaction-type']) ? strtolower(trim((string) $response['transaction-type'])) : '';
+
+        return $type === '' || $type === 'sale';
+    }
+
+    /**
+     * Records the order as paid by an attempt the gateway has approved, when the order still waits
+     * for payment
+     *
+     * @param       array       $opencart_order     OpenCart order
+     * @param       string      $paynet_id          PaynetEasy payment id
+     */
+    protected function recordApprovedPayment(array $opencart_order, $paynet_id)
+    {
+        if (!$this->isAwaitingPayment($opencart_order) || !ctype_digit((string) $paynet_id))
+        {
+            return;
+        }
+
+        // The library checks the approved amount only against a positive amount of the order
+        if ((float) $this->getOrderAmount($opencart_order) <= 0)
+        {
+            throw new ResponseException("Order with id '" . (int) $opencart_order['order_id'] . "' has an approved payment that must be checked");
+        }
+
+        try
+        {
+            $this->completeOrder($opencart_order);
+        }
+        catch (\Throwable $e)
+        {
+            // The payment is approved at the gateway: the customer is not asked to pay again, the
+            // return or the notification records it
+            $this->log->write('PaynetEasy: the approved payment ' . $paynet_id . ' of order ' . (int) $opencart_order['order_id'] . ' could not be recorded: ' . get_class($e));
+            throw new ResponseException("Order with id '" . (int) $opencart_order['order_id'] . "' has an approved payment that could not be recorded");
+        }
+
+        // The order is paid: a failure of the note does not make it a failed start
+        try
+        {
+            $this->addOrderNote(
+                $opencart_order['order_id'],
+                $this->getModuleConfigValue('order_success_status'),
+                $this->getPaymentNotePrefix($paynet_id) . 'approved'
+            );
+            $this->log->write("PaynetEasy: payment {$paynet_id} of order " . (int) $opencart_order['order_id'] . " was found approved before a new payment");
+        }
+        catch (\Throwable $e)
+        {
+            // The status of the order shows the payment
+        }
+    }
+
+    /**
+     * Adds a note about a signed notification of another operation of a payment (refund,
+     * chargeback, cancel): once for the payment, the operation and its status
+     *
+     * @param       array       $opencart_order     OpenCart order
+     * @param       array       $callback_data      Request fields
+     * @param       string      $type               Operation of the notification
+     */
+    protected function noteOtherOperation(array $opencart_order, array $callback_data, $type)
+    {
+        $order_id  = (int) $opencart_order['order_id'];
+        // The same id as the signature check takes (orderid or paynet-order-id)
+        $paynet_id = preg_replace('/\D/', '', (string) (new CallbackResponse($callback_data))->getPaymentPaynetId());
+        $status    = isset($callback_data['status']) && is_scalar($callback_data['status']) ? preg_replace('/[^a-z_-]/i', '', (string) $callback_data['status']) : '';
+        $type      = preg_replace('/[^a-z_-]/', '', $type);
+        // Not the beginning of the notes about the payment itself ("PaynetEasy: payment <id> ..."). The
+        // operation is not part of the signature: the note tells what the notification names.
+        $note      = "PaynetEasy: a notification about payment {$paynet_id} names the operation '{$type}' with status '{$status}'. " .
+                     'The order was not changed, check the payment in the PaynetEasy merchant interface.';
+
+        if ($this->countOrderNotes($order_id, $note) == 0)
+        {
+            // The note is shown with the present status of the order
+            $this->addOrderNote($order_id, (int) $opencart_order['order_status_id'], $note);
+        }
+
+        $this->log->write("PaynetEasy: {$type} notification of payment {$paynet_id} for order " . (int) $order_id . ", status '{$status}', the order was not changed");
+    }
+
+    /**
+     * Checks the settings the payment needs
+     *
+     * @throws      RuntimeException        A setting is missing or wrong (its name, not its value, is told)
+     */
+    protected function assertSettings()
+    {
+        foreach (array('login', 'signing_key', 'end_point') as $key)
+        {
+            if (trim((string) $this->getModuleConfigValue($key)) === '')
+            {
+                throw new RuntimeException("PaynetEasy setting '{$key}' is empty", self::CONFIG_ERROR);
+            }
+        }
+
+        $url_key = (string) $this->getModuleConfigValue('gateway_mode') === 'production' ? 'production_gateway' : 'sandbox_gateway';
+        if (!Validator::validateByRule((string) $this->getModuleConfigValue($url_key), Validator::HTTPS_URL, false))
+        {
+            throw new RuntimeException("PaynetEasy setting '{$url_key}' is not an https address", self::CONFIG_ERROR);
         }
     }
 
@@ -517,6 +861,14 @@ class ModelPaymentPayneteasyForm extends Model
      */
     protected function addOrderNote($order_id, $status_id, $comment)
     {
+        // OpenCart shows a note in the order history only with an existing status: an order that
+        // waits for payment (status 0) gets the note with the default status of new orders. The
+        // customer does not see it (notify = 0), the status of the order is not changed.
+        if ((int) $status_id === 0)
+        {
+            $status_id = (int) $this->getConfigValue('config_order_status_id');
+        }
+
         $this->db->query
         ("
             INSERT INTO `" . DB_PREFIX . "order_history`
@@ -581,18 +933,12 @@ class ModelPaymentPayneteasyForm extends Model
     {
         try
         {
-            $response = new CallbackResponse($callback_data);
-            $key      = (string) $this->getModuleConfigValue('signing_key');
-            $control  = (string) $response->getControlCode();
-
-            if (    $key === ''
-                ||  (string) $response->getPaymentClientId() !== (string) (int) $order_id
-                ||  $control === ''
-                ||  !hash_equals(sha1($response->getStatus() . $response->getPaymentPaynetId() .
-                                      $response->getPaymentClientId() . $key), $control))
+            if (!$this->hasGatewaySignature($order_id, $callback_data))
             {
                 return false;
             }
+
+            $response = new CallbackResponse($callback_data);
 
             // The signed ids are joined without a separator: the payment must be one of this order
             try
@@ -606,7 +952,7 @@ class ModelPaymentPayneteasyForm extends Model
                       AND `paynet_id` = '{$this->db->escape((string) $response->getPaymentPaynetId())}'
                 ");
             }
-            catch (Exception $e)
+            catch (\Throwable $e)
             {
                 // The attempts can not be read now: the signature is valid, the gateway sends it again
                 return true;
@@ -614,7 +960,64 @@ class ModelPaymentPayneteasyForm extends Model
 
             return (int) $known->row['total'] > 0;
         }
-        catch (Exception $e)
+        catch (\Throwable $e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * True, if the payment named by the request is an attempt of the order. A failure of the database
+     * is not an answer: it is passed on (the gateway repeats the notification).
+     *
+     * @param       integer     $order_id           Order ID
+     * @param       array       $callback_data      Request fields
+     *
+     * @return      boolean
+     */
+    protected function isPaymentOfOrder($order_id, array $callback_data)
+    {
+        $paynet_id = (string) (new CallbackResponse($callback_data))->getPaymentPaynetId();
+        if (!ctype_digit($paynet_id))
+        {
+            return false;
+        }
+
+        $known = $this->db->query
+        ("
+            SELECT COUNT(*) AS `total`
+            FROM `" . DB_PREFIX . "payneteasy_form_payment`
+            WHERE `client_id` = '" . (int) $order_id . "'
+              AND `paynet_id` = '{$this->db->escape($paynet_id)}'
+        ");
+
+        return (int) $known->row['total'] > 0;
+    }
+
+    /**
+     * True, if the status, the payment id and the order id of the request are signed with the key
+     * of the shop for this order (the payment id is not checked against the attempts of the order)
+     *
+     * @param       integer     $order_id           Order ID of the address
+     * @param       array       $callback_data      Request fields
+     *
+     * @return      boolean
+     */
+    protected function hasGatewaySignature($order_id, array $callback_data)
+    {
+        try
+        {
+            $response = new CallbackResponse($callback_data);
+            $key      = (string) $this->getModuleConfigValue('signing_key');
+            $control  = (string) $response->getControlCode();
+
+            return  $key !== ''
+                &&  (string) $response->getPaymentClientId() === (string) (int) $order_id
+                &&  $control !== ''
+                &&  hash_equals(sha1($response->getStatus() . $response->getPaymentPaynetId() .
+                                     $response->getPaymentClientId() . $key), $control);
+        }
+        catch (\Throwable $e)
         {
             return false;
         }
@@ -625,11 +1028,11 @@ class ModelPaymentPayneteasyForm extends Model
      * the order lock is busy, the status request failed or the gateway does not confirm
      * the approval yet. Data that do not match the payment are final.
      *
-     * @param       Exception       $exception
+     * @param       \Throwable      $exception
      *
      * @return      boolean
      */
-    public function isTemporaryFailure(Exception $exception)
+    public function isTemporaryFailure(\Throwable $exception)
     {
         if ($exception instanceof RuntimeException && $exception->getCode() === self::LOCK_BUSY)
         {
@@ -672,7 +1075,7 @@ class ModelPaymentPayneteasyForm extends Model
             // Under the lock of the order: the gateway notification may give the result right now
             $this->lockOrder($order_id);
         }
-        catch (Exception $e)
+        catch (\Throwable $e)
         {
             return;
         }
@@ -689,7 +1092,7 @@ class ModelPaymentPayneteasyForm extends Model
                 $this->addOrderNote($order_id, 0, self::UNKNOWN_RESULT_NOTE);
             }
         }
-        catch (Exception $e)
+        catch (\Throwable $e)
         {
             $this->log->write('PaynetEasy: the note for the merchant was not added to order ' . (int) $order_id);
         }
@@ -927,7 +1330,7 @@ class ModelPaymentPayneteasyForm extends Model
      * @param       MageOrder       $mageOrder          Magento order
      * @param       string          $redirectUrl        Url for final payment processing
      *
-     * @return      PaynetTransaction                   PaynetEasy payment transaction
+     * @return      PaymentTransaction                  PaynetEasy payment transaction
      */
     protected function getPaynetTransaction(array $opencart_order, $redirect_url = null)
     {

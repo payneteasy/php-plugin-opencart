@@ -19,7 +19,7 @@
 
 ## Системные требования
 
-* PHP 5.3 - 5.5
+* PHP 7.1 или новее
 * [Расширение curl](http://php.net/manual/en/book.curl.php)
 * [OpenCart](http://www.opencart.com/index.php?route=download/download) 1.x (плагин тестировался с версией 1.5)
 
