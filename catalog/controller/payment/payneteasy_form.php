@@ -11,14 +11,37 @@ class ControllerPaymentPaynetEasyForm extends Controller
     const WAIT_SECONDS = 10;
 
     /**
+     * Session key of the token of the payment start form
+     */
+    const START_TOKEN_KEY = 'payneteasy_form_start_token';
+
+    /**
+     * The request comes from the customer of the order: a valid return token, the order of the
+     * session, or a return signed by the gateway
+     *
+     * @var boolean
+     */
+    protected $result_owner = false;
+
+    /**
      * Display "Continue" button on checkout form
      */
     public function index()
     {
         $this->language->load('payment/payneteasy_form');
 
+        // The payment is started only by the form of this page: a link from another site does not
+        // start it. One token for the session, so another open tab of the checkout keeps working.
+        if (    !isset($this->session->data[self::START_TOKEN_KEY])
+            ||  !is_string($this->session->data[self::START_TOKEN_KEY])
+            ||  strlen($this->session->data[self::START_TOKEN_KEY]) !== 32)
+        {
+            $this->session->data[self::START_TOKEN_KEY] = bin2hex(random_bytes(16));
+        }
+
         $this->data['button_continue']          = $this->language->get('button_continue');
         $this->data['button_continue_action']   = $this->getSecureLink('payment/payneteasy_form/start');
+        $this->data['start_token']              = $this->session->data[self::START_TOKEN_KEY];
 
         $this->template = $this->getTemplatePath('payneteasy_form_checkout.php');
 
@@ -38,8 +61,18 @@ class ControllerPaymentPaynetEasyForm extends Controller
         $this->language->load('payment/payneteasy_form');
         $this->load->model('payment/payneteasy_form');
 
-        $order_id       = $this->session->data['order_id'];
-        $redirect_url   = $this->getSecureLink('payment/payneteasy_form/finish', "order_id={$order_id}", 'SSL');
+        // Only the form of the checkout page starts a payment: a GET request or a request without
+        // the token of the session (a link or a form of another site) starts nothing
+        if (!$this->isValidStartRequest())
+        {
+            $this->errorRedirect('text_technical_error');
+        }
+
+        $order_id       = (int) $this->session->data['order_id'];
+        // The return token lets the customer see the result also when the shop session is lost
+        $return_token   = $this->model_payment_payneteasy_form->getReturnToken($order_id);
+        $redirect_url   = $this->getSecureLink('payment/payneteasy_form/finish',
+                                               "order_id={$order_id}" . ($return_token !== '' ? "&rt={$return_token}" : ''));
 
         try
         {
@@ -128,6 +161,11 @@ class ControllerPaymentPaynetEasyForm extends Controller
                     $fields[$field] = substr((string) $posted[$field], 0, 255);
                 }
             }
+            // The return token of the address is kept (it is checked on the next request)
+            if (isset($posted['rt']) && is_string($posted['rt']) && preg_match('/^[0-9a-f]{32}$/', $posted['rt']))
+            {
+                $fields['rt'] = $posted['rt'];
+            }
 
             header_remove('Set-Cookie');
             // The address carries the signed fields: it is not kept or passed on
@@ -150,13 +188,53 @@ class ControllerPaymentPaynetEasyForm extends Controller
             $is_server_callback = true;
         }
 
+        // The kind of the request is found before the order is read: a request signed by the
+        // gateway for this order, the customer of the order, or anybody else. Anybody else gets
+        // the same answer for any order number, and the order is neither locked nor read, the
+        // gateway is not asked and nothing is written.
+        $is_gateway = $order_id > 0 && $this->model_payment_payneteasy_form->hasGatewaySignature($order_id, $callback);
+
+        if (!$is_gateway)
+        {
+            // A notification is accepted only with the signature of the gateway
+            if ($is_server_callback || $order_id <= 0 || !$this->isOrderCustomer($order_id))
+            {
+                $this->answerOutsider($is_server_callback);
+            }
+        }
+
         // A notification that ends before it is answered (the database layer of older PHP versions
         // stops the request on an error) is repeated by the gateway: the answer is 503 until the
-        // result is known
+        // result is known (set before the first query of the window; the explicit
+        // answers below replace it)
         if ($is_server_callback && !headers_sent())
         {
             http_response_code(503);
             header('Retry-After: 60');
+        }
+
+        // From here on the request is signed by the gateway or comes from the customer: a browser
+        // is the customer of the order (with a signed return also for orders started before the
+        // return token), a notification is the gateway
+        $this->result_owner = !$is_server_callback;
+
+        // Not more than one gateway request in a few seconds: for the customer of the order
+        // (the customer sees the waiting page meanwhile), and for the same signed notification
+        // (a repeated one is answered "send it again")
+        $window = $is_server_callback
+                ? 'sig.' . $order_id . '.' . substr(sha1(strtolower(isset($callback['control']) ? $callback['control'] : (isset($callback['merchant_control']) ? $callback['merchant_control'] : ''))), 0, 20)
+                : 'order.' . $order_id;
+
+        if (!$this->model_payment_payneteasy_form->claimWindow($window))
+        {
+            if ($is_server_callback)
+            {
+                $this->answerServerCallback(503);
+            }
+
+            // No order lock and no gateway request: the page opens itself again after the window
+            $this->waitPage($order_id, $callback, $is_gateway && $this->model_payment_payneteasy_form->isSignedRequest($order_id, $callback));
+            return;
         }
 
         // A request with the signature of the gateway: a failure to process it now is
@@ -212,10 +290,7 @@ class ControllerPaymentPaynetEasyForm extends Controller
         // goes to the result page, anybody else to the home page
         if ($response === null)
         {
-            $own_order = isset($this->session->data['order_id'])
-                      && (int) $this->session->data['order_id'] === $order_id;
-
-            if (!$own_order)
+            if (!$this->result_owner)
             {
                 $this->redirect($this->getSecureLink('common/home'));
             }
@@ -294,19 +369,80 @@ class ControllerPaymentPaynetEasyForm extends Controller
     }
 
     /**
+     * The answer to a request that is neither signed by the gateway nor made by the customer of
+     * the order: the same for any order number, given without reading the order. A notification
+     * gets 400, a browser goes to the home page.
+     *
+     * @param       boolean     $is_server_callback     The request is answered like a notification
+     */
+    protected function answerOutsider($is_server_callback)
+    {
+        if ($is_server_callback)
+        {
+            $this->answerServerCallback(400);
+        }
+
+        $this->redirect($this->getSecureLink('common/home'));
+    }
+
+    /**
+     * True, if the request comes from the customer of the order: the address has the return
+     * token of the order, or the order is the one of the shop session
+     *
+     * @param       integer     $order_id       Order ID of the address
+     *
+     * @return      boolean
+     */
+    protected function isOrderCustomer($order_id)
+    {
+        $token = isset($this->request->get['rt']) && is_string($this->request->get['rt']) ? $this->request->get['rt'] : '';
+
+        if ($token !== '' && $this->model_payment_payneteasy_form->isValidReturnToken($order_id, $token))
+        {
+            return true;
+        }
+
+        // Orders started before the return token: the order of the session
+        return  isset($this->session->data['order_id'])
+            &&  (int) $this->session->data['order_id'] === (int) $order_id;
+    }
+
+    /**
+     * True, if the payment is started by the form of the checkout page: a POST request with the
+     * token of the session
+     *
+     * @return      boolean
+     */
+    protected function isValidStartRequest()
+    {
+        if (!isset($_SERVER['REQUEST_METHOD']) || $_SERVER['REQUEST_METHOD'] !== 'POST')
+        {
+            return false;
+        }
+
+        $expected = isset($this->session->data[self::START_TOKEN_KEY]) && is_string($this->session->data[self::START_TOKEN_KEY])
+                  ? $this->session->data[self::START_TOKEN_KEY] : '';
+        $sent     = isset($this->request->post['payneteasy_token']) && is_string($this->request->post['payneteasy_token'])
+                  ? $this->request->post['payneteasy_token'] : '';
+
+        return strlen($expected) === 32 && hash_equals($expected, $sent);
+    }
+
+    /**
      * The page of a payment that is not finished: it opens itself again a few times and
      * then says that the result is not known yet
      *
      * @param       integer     $order_id       Order ID
      * @param       array       $callback       Signed fields of the return
+     * @param       boolean     $signed         The request has the signature of the gateway
      */
-    protected function waitPage($order_id, array $callback)
+    protected function waitPage($order_id, array $callback, $signed = true)
     {
         $shown = isset($this->request->get['pne_wait']) ? max(0, (int) $this->request->get['pne_wait']) : 0;
 
         if ($shown >= self::MAX_WAIT_PAGES)
         {
-            $this->resultUnknownPage($order_id, true);
+            $this->resultUnknownPage($order_id, $signed);
             return;
         }
 
@@ -319,6 +455,12 @@ class ControllerPaymentPaynetEasyForm extends Controller
             {
                 $fields[$field] = substr($callback[$field], 0, 255);
             }
+        }
+        // The customer of the order keeps being recognised without the shop session
+        $return_token = $this->model_payment_payneteasy_form->getReturnToken($order_id);
+        if ($return_token !== '')
+        {
+            $fields['rt'] = $return_token;
         }
         $fields['pne_wait'] = $shown + 1;
 
@@ -339,11 +481,8 @@ class ControllerPaymentPaynetEasyForm extends Controller
      */
     protected function resultUnknownPage($order_id, $signed)
     {
-        $own_order = isset($this->session->data['order_id'])
-                  && (int) $this->session->data['order_id'] === (int) $order_id;
-
         // Nobody waits for the result of another order
-        if (!$own_order && !$signed)
+        if (!$this->result_owner && !$signed)
         {
             $this->redirect($this->getSecureLink('common/home'));
         }
@@ -456,7 +595,7 @@ class ControllerPaymentPaynetEasyForm extends Controller
     {
         $custom_path = "{$this->config->get('config_template')}/template/payment/{$template_name}";
 
-        if (file_exists(DIR_TEMPLATE . $custom_path))
+        if (file_exists(DIR_TEMPLATE . $custom_path) && $this->isCurrentTemplate($template_name, $custom_path))
         {
             return $custom_path;
         }
@@ -464,6 +603,49 @@ class ControllerPaymentPaynetEasyForm extends Controller
         {
             return "default/template/payment/{$template_name}";
         }
+    }
+
+    /**
+     * False for a theme copy of the checkout button made from an earlier version: it has no start
+     * token, and the payment would never start. Such a copy is skipped for the template of the
+     * module, and the merchant gets a note in the OpenCart log (at most once an hour).
+     *
+     * @param       string      $template_name      Template file name
+     * @param       string      $custom_path        Path of the theme copy below DIR_TEMPLATE
+     *
+     * @return      boolean
+     */
+    protected function isCurrentTemplate($template_name, $custom_path)
+    {
+        if ($template_name !== 'payneteasy_form_checkout.php')
+        {
+            return true;
+        }
+
+        $contents = @file_get_contents(DIR_TEMPLATE . $custom_path);
+        if (is_string($contents) && strpos($contents, 'payneteasy_token') !== false)
+        {
+            return true;
+        }
+
+        try
+        {
+            // The OpenCart file cache keeps the time of the last note (nothing is written to the database)
+            $cache_key = 'payneteasy.oldtemplate.' . preg_replace('/[^a-z0-9_]/', '', strtolower((string) $this->config->get('config_template')));
+            $last      = $this->cache->get($cache_key);
+            if (!is_numeric($last) || time() - (int) $last >= 3600 || time() < (int) $last)
+            {
+                $this->cache->set($cache_key, (string) time());
+                $this->log->write('PaynetEasy: the theme copy of payment/payneteasy_form_checkout.php has no start token and is not used; ' .
+                                  'the template of the module is shown. Update or remove the theme copy.');
+            }
+        }
+        catch (\Throwable $e)
+        {
+            // Only the note is lost
+        }
+
+        return false;
     }
 
     /**

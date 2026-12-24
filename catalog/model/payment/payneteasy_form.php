@@ -48,6 +48,12 @@ class ModelPaymentPayneteasyForm extends Model
     const UNKNOWN_RESULT_NOTE = 'PaynetEasy: the result of the payment is not known yet. Check the payment in the PaynetEasy merchant interface.';
 
     /**
+     * Seconds of the window in which a key (the order for customer requests, a signed notification)
+     * causes not more than one gateway request
+     */
+    const WINDOW_SECONDS = 3;
+
+    /**
      * Get payment method metadata
      *
      * @param       array       $address        Billing address
@@ -162,7 +168,8 @@ class ModelPaymentPayneteasyForm extends Model
             }
             catch (\Throwable $e)
             {
-                // No usable answer: the attempt may be paid, so no new payment is started
+                // No usable answer (also an approved answer about another operation, which the library
+                // refuses): the attempt may be paid, so no new payment is started
                 throw new ResponseException("Order with id '" . (int) $order_id . "' has a payment that can not be checked now");
             }
 
@@ -476,7 +483,8 @@ class ModelPaymentPayneteasyForm extends Model
             }
             catch (\Throwable $e)
             {
-                // Declined or filtered is final; any other failure (also an error answer): the attempt may still be paid
+                // Declined or filtered is final; any other failure (also an error answer, or an approved answer
+                // about another operation, which the library refuses): the attempt may still be paid
                 if (in_array($transaction->getStatus(), array(PaymentTransaction::STATUS_DECLINED, PaymentTransaction::STATUS_FILTERED), true))
                 {
                     continue;
@@ -637,7 +645,8 @@ class ModelPaymentPayneteasyForm extends Model
             }
             catch (\Throwable $e)
             {
-                // An answer that did not pass the checks (also an error answer with a declined status)
+                // An answer that did not pass the checks (also an error answer with a declined status,
+                // and an approved answer about a cancel, a void or a refund, which the library refuses)
                 // does not show that the sale was declined: it may be paid
                 throw new ResponseException("Order with id '{$order_id}' has a payment that can not be checked now");
             }
@@ -1003,7 +1012,7 @@ class ModelPaymentPayneteasyForm extends Model
      *
      * @return      boolean
      */
-    protected function hasGatewaySignature($order_id, array $callback_data)
+    public function hasGatewaySignature($order_id, array $callback_data)
     {
         try
         {
@@ -1020,6 +1029,99 @@ class ModelPaymentPayneteasyForm extends Model
         catch (\Throwable $e)
         {
             return false;
+        }
+    }
+
+    /**
+     * Return token of the order: the first 32 hex digits of HMAC-SHA256("return:" + order id) with
+     * the control key. Nothing is stored; a new control key makes the old tokens invalid.
+     *
+     * @param       integer     $order_id       Order ID
+     *
+     * @return      string                      Token, '' when the control key is not set
+     */
+    public function getReturnToken($order_id)
+    {
+        $key = (string) $this->getModuleConfigValue('signing_key');
+
+        return $key === '' ? '' : substr(hash_hmac('sha256', 'return:' . (int) $order_id, $key), 0, 32);
+    }
+
+    /**
+     * True, if the token is the return token of the order
+     *
+     * @param       integer     $order_id       Order ID
+     * @param       string      $token          Token from the request
+     *
+     * @return      boolean
+     */
+    public function isValidReturnToken($order_id, $token)
+    {
+        $expected = $this->getReturnToken($order_id);
+
+        return  $expected !== ''
+            &&  is_string($token)
+            &&  preg_match('/^[0-9a-f]{32}$/', $token) === 1
+            &&  hash_equals($expected, $token);
+    }
+
+    /**
+     * Takes the window of the key: false when the key was taken less than WINDOW_SECONDS ago or
+     * another request is taking it right now. The time is kept in the cache of OpenCart. When the
+     * window can not be read the request is not limited.
+     *
+     * @param       string      $key        'order.<id>' or 'sig.<id>.<hash of the signature>'
+     *
+     * @return      boolean
+     */
+    public function claimWindow($key)
+    {
+        $key  = preg_replace('/[^a-z0-9._]/', '', strtolower((string) $key));
+        $lock = $this->db->escape(substr(DB_DATABASE . '.' . DB_PREFIX, 0, 30) . 'payneteasy_w_' . substr(sha1($key), 0, 16));
+
+        try
+        {
+            // The window is read and written by one request at a time; a request that finds it
+            // being taken does not wait
+            if ((int) $this->db->query("SELECT GET_LOCK('{$lock}', 0) AS `locked`")->row['locked'] !== 1)
+            {
+                return false;
+            }
+        }
+        catch (\Throwable $e)
+        {
+            return true;
+        }
+
+        try
+        {
+            $cache_key = 'payneteasy.window.' . $key;
+            $now       = microtime(true);
+            $last      = $this->cache->get($cache_key);
+
+            if (is_numeric($last) && $now >= (float) $last && $now - (float) $last < self::WINDOW_SECONDS)
+            {
+                return false;
+            }
+
+            $this->cache->set($cache_key, sprintf('%.3F', $now));
+
+            return true;
+        }
+        catch (\Throwable $e)
+        {
+            return true;
+        }
+        finally
+        {
+            try
+            {
+                $this->db->query("SELECT RELEASE_LOCK('{$lock}')");
+            }
+            catch (\Throwable $e)
+            {
+                // The lock ends with the connection
+            }
         }
     }
 
