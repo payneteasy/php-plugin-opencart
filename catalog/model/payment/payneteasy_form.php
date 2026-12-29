@@ -54,6 +54,19 @@ class ModelPaymentPayneteasyForm extends Model
     const WINDOW_SECONDS = 3;
 
     /**
+     * Seconds under the order lock after which no more status requests about other attempts
+     * are started: a parallel notification waits for the lock only 15 seconds
+     */
+    const LOCKED_STATUS_SECONDS = 20;
+
+    /**
+     * Time when this request took the order lock, 0 without the lock
+     *
+     * @var float
+     */
+    protected $lock_taken_at = 0;
+
+    /**
      * Get payment method metadata
      *
      * @param       array       $address        Billing address
@@ -154,6 +167,12 @@ class ModelPaymentPayneteasyForm extends Model
         // Only a form the gateway still reports as open
         if (!empty($open->row['form_url']) && strpos($open->row['form_url'], 'https://') === 0)
         {
+            // The lock is held too long: the open form is checked by the next request
+            if ($this->isLockedTooLong())
+            {
+                throw new ResponseException("Order with id '" . (int) $order_id . "' has a payment that can not be checked now");
+            }
+
             $transaction = $this->getPaynetTransaction($opencart_order);
             $transaction->getPayment()->setPaynetId($open->row['paynet_id']);
             $transaction->setStatus(PaymentTransaction::STATUS_PROCESSING);
@@ -473,6 +492,12 @@ class ModelPaymentPayneteasyForm extends Model
 
         foreach ($attempts->rows as $row)
         {
+            // The lock is held too long: an attempt that is not checked may still be paid
+            if ($this->isLockedTooLong())
+            {
+                return true;
+            }
+
             $transaction = $this->getPaynetTransaction($opencart_order);
             $transaction->getPayment()->setPaynetId($row['paynet_id']);
             $transaction->setStatus(PaymentTransaction::STATUS_PROCESSING);
@@ -634,6 +659,12 @@ class ModelPaymentPayneteasyForm extends Model
         // on with the older ones); an attempt that is not checked yet may be paid
         foreach (array_slice($attempts->rows, 0, 5) as $row)
         {
+            // The lock is held too long: the next request goes on with the attempts not checked
+            if ($this->isLockedTooLong())
+            {
+                throw new ResponseException("Order with id '{$order_id}' has a payment that can not be checked now");
+            }
+
             $paynet_id   = (string) $row['paynet_id'];
             $transaction = $this->getPaynetTransaction($opencart_order);
             $transaction->getPayment()->setPaynetId($paynet_id);
@@ -904,6 +935,8 @@ class ModelPaymentPayneteasyForm extends Model
         {
             throw new RuntimeException("Order '" . (int) $order_id . "' is being processed by another request", self::LOCK_BUSY);
         }
+
+        $this->lock_taken_at = microtime(true);
     }
 
     /**
@@ -914,6 +947,18 @@ class ModelPaymentPayneteasyForm extends Model
     protected function unlockOrder($order_id)
     {
         $this->db->query("SELECT RELEASE_LOCK('{$this->db->escape($this->getOrderLockName($order_id))}')");
+
+        $this->lock_taken_at = 0;
+    }
+
+    /**
+     * True, if this request has held the order lock longer than LOCKED_STATUS_SECONDS
+     *
+     * @return      boolean
+     */
+    protected function isLockedTooLong()
+    {
+        return $this->lock_taken_at > 0 && microtime(true) - $this->lock_taken_at >= self::LOCKED_STATUS_SECONDS;
     }
 
     /**
@@ -1583,6 +1628,9 @@ class ModelPaymentPayneteasyForm extends Model
         if (empty($payment_processor))
         {
             $payment_processor = new PaymentProcessor;
+
+            // Short timeouts for the status request, which runs under the order lock
+            $payment_processor->setGatewayClient(new PaynetEasyFormStatusTimeoutClient);
         }
 
         return $payment_processor;
@@ -1613,5 +1661,55 @@ class ModelPaymentPayneteasyForm extends Model
     protected function getConfigValue($key)
     {
         return $this->config->get($key);
+    }
+}
+
+/**
+ * Gateway client with short timeouts for the status request.
+ *
+ * The status request runs under the order lock, and a second request waits for that lock only
+ * 15 seconds. With the library timeouts (10 + 60 seconds) a slow gateway keeps the lock long
+ * enough for a parallel notification to get 503. A status answer slower than 10 seconds is a
+ * temporary failure here: the status request only reads, and the notification or the customer
+ * return repeats it.
+ *
+ * Other requests (sale-form) keep the library timeouts: a shorter timeout there would lose
+ * the answer to a payment that may have been created.
+ */
+class PaynetEasyFormStatusTimeoutClient extends \PaynetEasy\PaynetEasyApi\Transport\GatewayClient
+{
+    /**
+     * Connection timeout of the status request, seconds
+     */
+    const STATUS_CONNECT_TIMEOUT = 5;
+
+    /**
+     * Total timeout of the status request, seconds
+     */
+    const STATUS_TIMEOUT = 10;
+
+    /**
+     * {@inheritdoc}
+     */
+    protected function sendRequest(\PaynetEasy\PaynetEasyApi\Transport\Request $request)
+    {
+        if ($request->getApiMethod() !== 'status')
+        {
+            return parent::sendRequest($request);
+        }
+
+        $options = $this->curlOptions;
+
+        $this->curlOptions[CURLOPT_CONNECTTIMEOUT] = self::STATUS_CONNECT_TIMEOUT;
+        $this->curlOptions[CURLOPT_TIMEOUT]        = self::STATUS_TIMEOUT;
+
+        try
+        {
+            return parent::sendRequest($request);
+        }
+        finally
+        {
+            $this->curlOptions = $options;
+        }
     }
 }
